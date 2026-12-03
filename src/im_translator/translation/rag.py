@@ -80,7 +80,12 @@ class GlossaryRAG:
         scored.sort(reverse=True)
         return [item[2] for item in scored[:top_k]]
 
-    def build_to_en_messages(self, source_text: str, top_k: int = 12) -> tuple[list[dict[str, str]], list[GlossaryEntry]]:
+    def build_to_en_messages(
+        self,
+        source_text: str,
+        top_k: int = 12,
+        decoder_notes: list[str] | None = None,
+    ) -> tuple[list[dict[str, str]], list[GlossaryEntry]]:
         """Build system + user messages for `[Source] -> English` translation."""
         hits = self.retrieve(source_text, top_k=top_k)
 
@@ -104,6 +109,11 @@ class GlossaryRAG:
                 note = f" — {entry.notes}" if entry.notes else ""
                 glossary_lines.append(f"- `{entry.term}`{meta} => {entry.en}{note}")
             system_parts.append("\n".join(glossary_lines))
+
+        if decoder_notes:
+            notes_lines = ["## Decoder Notes"] + [f"- {n}" for n in decoder_notes if n.strip()]
+            if len(notes_lines) > 1:
+                system_parts.append("\n".join(notes_lines))
 
         messages = [
             {"role": "system", "content": "\n\n".join(system_parts)},

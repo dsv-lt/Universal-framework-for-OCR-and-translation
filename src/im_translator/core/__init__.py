@@ -51,6 +51,7 @@ __all__ = [
     "GlyphsMetaConfig",
     "LanguageClass",
     "LoadedPack",
+    "ModelManager",
     "PackManifest",
     "PipelineResult",
     "PostprocessConfig",
@@ -77,10 +78,15 @@ __all__ = [
 ]
 
 if TYPE_CHECKING:
+    from im_translator.core.model_manager import ModelManager
     from im_translator.core.pipeline import TranslationPipeline
 
 
 def __getattr__(name: str) -> Any:
+    if name == "ModelManager":
+        from im_translator.core.model_manager import ModelManager
+
+        return ModelManager
     if name == "TranslationPipeline":
         from im_translator.core.pipeline import TranslationPipeline
 

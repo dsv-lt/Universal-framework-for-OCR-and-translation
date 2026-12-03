@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from im_translator.core.pack_loader import load_pack
+from im_translator.core.settings import load_settings
 from im_translator.translation.client import OpenAICompatibleClient
 from im_translator.translation.pivot import PivotTranslator
 
@@ -24,13 +25,14 @@ SANITY_SENTENCES = [
 
 
 def main() -> None:
+    settings = load_settings()
     pack = load_pack(PACK_DIR)
     ocr_data = json.loads(OCR_JSON.read_text(encoding="utf-8"))
 
     client = OpenAICompatibleClient(
-        base_url="http://127.0.0.1:8081/v1",
-        api_key="not-needed",
-        model="gemma-3-12b-it-Q4_K_M",
+        base_url=settings.llm_base_url,
+        api_key=settings.effective_llm_api_key,
+        model=settings.llm_model,
         timeout=180.0,
     )
     translator = PivotTranslator(client)
@@ -83,8 +85,8 @@ def main() -> None:
     OUT_JSON.write_text(
         json.dumps(
             {
-                "llm_model": "gemma-3-12b-it-Q4_K_M.gguf",
-                "endpoint": "http://127.0.0.1:8081/v1",
+                "llm_model": settings.llm_model,
+                "endpoint": settings.llm_base_url,
                 "sanity_checks": sanity_results,
                 "frames": frame_results,
             },

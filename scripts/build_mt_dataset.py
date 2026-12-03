@@ -56,9 +56,9 @@ DOMAIN_CORPUS = [
     "Vortex bortitzak itsasontzia eraman zuen urrunera.",
     "Xanadu eta Buena herriak mapan agertzen dira.",
     "Kristal distiratsuak magia gordetzen du barruan.",
-    "Prezioa: rrr zilar txanpon eta kk brontze.",
-    "Urtea: wwww eeee rrr kk.",
-    "Sari handia: zzz urre txanpon bizirik edo hilda!",
+    "Prezioa: rrr zilar txanpon eta rr brontze.",
+    "Urtea: ffff eeee rrr rr.",
+    "Sari handia: bbb urre txanpon bizirik edo hilda!",
     "Kontuz: zirkulu debekatua - ez ukitu harria!",
 ]
 
@@ -145,7 +145,7 @@ def _synthesize_rare_and_lex_lines(count: int, seed: int = 123) -> list[str]:
     puncts = [".", ".", ".", ",", ";", ":", "!", "?", "-"]
     rare_words = [
         "Quagmire", "Vortex", "Wig", "Xanadu", "Zanoba", "Sylphiette", "Cliff",
-        "Kishirika", "Roxy", "Jewel", "Queen", "kzk", "rrr", "eee", "zzz", "ww", "gg",
+        "Kishirika", "Roxy", "Jewel", "Queen", "rbr", "rrr", "eee", "bbb", "ff", "vv",
     ]
     out: list[str] = []
     for _ in range(count):

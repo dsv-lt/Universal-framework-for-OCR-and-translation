@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
+from im_translator.core.model_manager import ModelManager
 from im_translator.core.pack_loader import LoadedPack
 from im_translator.core.schemas import (
     DetectedRegion,
@@ -19,9 +22,7 @@ from im_translator.detection.dewarp import (
     dewarp_polygon,
     group_and_sort_regions,
 )
-from im_translator.detection.registry import get_detector
 from im_translator.recognition.onnx_ocr import crop_to_png_base64
-from im_translator.recognition.registry import get_recognizer
 from im_translator.translation.client import OpenAICompatibleClient
 from im_translator.translation.pivot import PivotTranslator
 
@@ -33,16 +34,18 @@ class TranslationPipeline:
         self,
         settings: AppSettings,
         llm_client: OpenAICompatibleClient | None = None,
+        model_manager: ModelManager | None = None,
     ) -> None:
         self.settings = settings
         self.llm_client = llm_client
+        self.model_manager = model_manager or ModelManager()
 
     def _get_llm_client(self) -> OpenAICompatibleClient:
         if self.llm_client is not None:
             return self.llm_client
         return OpenAICompatibleClient(
             base_url=self.settings.llm_base_url,
-            api_key=self.settings.llm_api_key,
+            api_key=self.settings.effective_llm_api_key,
             model=self.settings.llm_model,
         )
 
@@ -53,14 +56,22 @@ class TranslationPipeline:
         detector_type: DetectorType | None = None,
         granularity: DetectionGranularity | None = None,
         demo_contour_fallback: bool = False,
+        detection_overrides: dict[str, Any] | None = None,
     ) -> list[DetectedRegion]:
         """Run text detection and geometric reading-order grouping without OCR."""
         det_type = detector_type or pack.manifest.detection.default_detector
         det_cfg = pack.manifest.detection.model_copy(deep=True)
+        det_cfg.default_detector = det_type
         if granularity is not None:
             det_cfg.granularity = granularity
+        if detection_overrides:
+            for field_name, val in detection_overrides.items():
+                if val is not None and hasattr(det_cfg, field_name):
+                    setattr(det_cfg, field_name, val)
 
-        detector = get_detector(det_type, self.settings.models_path, device=self.settings.device)
+        detector = self.model_manager.get_detector(
+            det_type, self.settings.models_path, device=self.settings.device
+        )
         if not detector.is_available and demo_contour_fallback:
             raw_regions = detect_contours_fallback(
                 image,
@@ -68,7 +79,8 @@ class TranslationPipeline:
                 granularity=det_cfg.granularity,
             )
         else:
-            raw_regions = detector.detect(image, det_cfg)
+            with self.model_manager.inference_lock:
+                raw_regions = detector.detect(image, det_cfg)
 
         return group_and_sort_regions(
             raw_regions,
@@ -87,6 +99,7 @@ class TranslationPipeline:
         regions_override: list[DetectedRegion] | None = None,
         skip_translation: bool = False,
         demo_contour_fallback: bool = False,
+        detection_overrides: dict[str, Any] | None = None,
     ) -> PipelineResult:
         """Execute full OCR + optional intermediate layer + pivot translation."""
         det_type = detector_type or pack.manifest.detection.default_detector
@@ -102,6 +115,7 @@ class TranslationPipeline:
                 pack=pack,
                 detector_type=det_type,
                 demo_contour_fallback=demo_contour_fallback,
+                detection_overrides=detection_overrides,
             )
 
         active_regions = [r for r in regions if r.enabled]
@@ -116,17 +130,30 @@ class TranslationPipeline:
             )
 
         crops = [dewarp_polygon(image, reg.polygon) for reg in active_regions]
-        recognizer = get_recognizer(rec_backend, self.settings)
-        rec_outputs = recognizer.recognize(crops, pack)
+        recognizer = self.model_manager.get_recognizer(rec_backend, self.settings)
+        with self.model_manager.inference_lock:
+            rec_outputs = recognizer.recognize(crops, pack)
 
         want_postprocess = pack.manifest.postprocess.enabled if use_postprocess is None else use_postprocess
-        can_postprocess = want_postprocess and pack.postprocess_fn is not None
-        if want_postprocess and pack.postprocess_fn is None:
+        pack_trusted = self.settings.allow_unsafe_postprocess or (
+            pack.pack_id in self.settings.trusted_pack_ids
+        )
+        can_postprocess = False
+        if want_postprocess and not pack.has_postprocess_module:
             warnings.append("Postprocess toggle is ON, but this pack does not define postprocess.py.")
+        elif want_postprocess and not pack_trusted:
+            warnings.append(
+                f"Postprocess skipped: pack '{pack.pack_id}' is not in trusted_pack_ids "
+                "(set allow_unsafe_postprocess=true to enable)."
+            )
+        elif want_postprocess:
+            can_postprocess = True
 
         region_results: list[RegionResult] = []
         raw_lines: list[str] = []
         post_lines: list[str] = []
+        orig_lines: list[str] = []
+        all_post_notes: list[str] = []
 
         for reg, crop, rec_out in zip(active_regions, crops, rec_outputs):
             raw_text = rec_out.text
@@ -137,12 +164,18 @@ class TranslationPipeline:
                     context={"pack_id": pack.pack_id, "region_id": reg.id, "confidence": rec_out.confidence},
                 )
                 post_text = post_res.text
+                orig_text = post_res.original_script
                 post_notes = post_res.notes
+                post_meta = post_res.metadata
+                all_post_notes.extend(post_notes)
             else:
                 post_text = raw_text
+                orig_text = raw_text
                 post_notes = []
+                post_meta = {}
 
             post_lines.append(post_text)
+            orig_lines.append(orig_text)
             region_results.append(
                 RegionResult(
                     region=reg,
@@ -150,12 +183,15 @@ class TranslationPipeline:
                     raw_text=raw_text,
                     confidence=rec_out.confidence,
                     postprocessed_text=post_text,
+                    original_script=orig_text,
                     postprocess_notes=post_notes,
+                    postprocess_metadata=post_meta,
                 )
             )
 
         raw_full = "\n".join(raw_lines)
         post_full = "\n".join(post_lines)
+        orig_full = "\n".join(orig_lines)
         en_text = ""
         target_text = ""
         glossary_hits = []
@@ -163,7 +199,12 @@ class TranslationPipeline:
         if not skip_translation and post_full.strip():
             translator = PivotTranslator(self._get_llm_client())
             try:
-                t_res = translator.translate(post_full, pack=pack, target_lang=tgt_lang)
+                t_res = translator.translate(
+                    post_full,
+                    pack=pack,
+                    target_lang=tgt_lang,
+                    decoder_notes=all_post_notes,
+                )
                 en_text = t_res.en_text
                 target_text = t_res.target_text
                 glossary_hits = t_res.glossary_hits
@@ -178,6 +219,8 @@ class TranslationPipeline:
             regions=region_results,
             raw_full_text=raw_full,
             postprocessed_full_text=post_full,
+            original_script_full_text=orig_full,
+            postprocess_notes=all_post_notes,
             en_text=en_text,
             target_lang=tgt_lang,
             target_text=target_text,

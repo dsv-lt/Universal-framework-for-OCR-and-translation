@@ -41,6 +41,7 @@ class PivotTranslator:
         source_text: str,
         pack: LoadedPack,
         target_lang: str = "ru",
+        decoder_notes: list[str] | None = None,
     ) -> TranslationOutput:
         """Execute `[Source] -> EN` and optionally `EN -> [target_lang]`."""
         cleaned = source_text.strip()
@@ -56,13 +57,13 @@ class PivotTranslator:
         norm_target = target_lang.strip().lower()
 
         if pack.manifest.translation.pivot_via_en or norm_target == "en":
-            en_messages, hits = rag.build_to_en_messages(cleaned)
+            en_messages, hits = rag.build_to_en_messages(cleaned, decoder_notes=decoder_notes)
             en_text = self.client.chat_completion(en_messages)
         else:
             # Direct translation path when pivot_via_en is explicitly disabled
             hits = rag.retrieve(cleaned)
             lang_label = _LANG_NAMES.get(norm_target, target_lang)
-            en_messages, _ = rag.build_to_en_messages(cleaned)
+            en_messages, _ = rag.build_to_en_messages(cleaned, decoder_notes=decoder_notes)
             en_messages[0]["content"] = en_messages[0]["content"].replace("English", lang_label)
             en_messages[1]["content"] = f"Translate to {lang_label}:\n\n<source_text>\n{cleaned}\n</source_text>"
             direct_text = self.client.chat_completion(en_messages)

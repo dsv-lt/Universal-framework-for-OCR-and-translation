@@ -17,8 +17,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from im_translator import __version__
+from im_translator.core.model_manager import ModelManager
 from im_translator.core.pack_loader import (
     create_pack_from_templates,
     discover_packs,
@@ -55,7 +57,7 @@ from im_translator.detection.dewarp import (
     dewarp_polygon,
     group_and_sort_regions,
 )
-from im_translator.detection.registry import get_detector, list_detectors_status
+from im_translator.detection.registry import list_detectors_status
 from im_translator.recognition.onnx_ocr import crop_to_png_base64
 from im_translator.recognition.registry import list_recognizers_status
 from im_translator.synth.generator import render_preview
@@ -180,8 +182,10 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
     """Create and configure the FastAPI application."""
     application = FastAPI(title="im_Translator", version=__version__)
     initial_settings = settings_override or load_settings()
-    configure_runtime_caches(initial_settings)
+    if settings_override is None:
+        configure_runtime_caches(initial_settings)
     application.state.settings = initial_settings
+    application.state.model_manager = ModelManager()
 
     allowed_hosts = ["127.0.0.1", "localhost", "::1", "[::1]", "testserver"]
     extra_hosts = os.environ.get("IM_TRANSLATOR_ALLOWED_HOSTS", "")
@@ -371,27 +375,34 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
         det_cfg.db_box_thresh = db_box_thresh
         det_cfg.db_unclip_ratio = db_unclip_ratio
 
-        det_impl = get_detector(detector, s.models_path, device=s.device)
-        used_fallback = False
-        if det_impl.is_available:
-            try:
-                raw_regions = det_impl.detect(rgb, det_cfg)
-            except ImportError as exc:
-                if not demo_contour_fallback:
-                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+        model_manager: ModelManager = application.state.model_manager
+        det_impl = model_manager.get_detector(detector, s.models_path, device=s.device)
+
+        def _run_detect() -> tuple[list[DetectedRegion], list[str], bool]:
+            used_fallback = False
+            if det_impl.is_available:
+                try:
+                    with model_manager.inference_lock:
+                        raw_regions = det_impl.detect(rgb, det_cfg)
+                except ImportError as exc:
+                    if not demo_contour_fallback:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                    raw_regions = detect_contours_fallback(rgb, detector_tag=detector, granularity=granularity)
+                    used_fallback = True
+            elif demo_contour_fallback:
                 raw_regions = detect_contours_fallback(rgb, detector_tag=detector, granularity=granularity)
                 used_fallback = True
-        elif demo_contour_fallback:
-            raw_regions = detect_contours_fallback(rgb, detector_tag=detector, granularity=granularity)
-            used_fallback = True
-        else:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Detector ONNX weights missing at '{format_display_path(det_impl.model_path)}'. Enable contour fallback or install weights.",
-            )
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Detector ONNX weights missing at '{format_display_path(det_impl.model_path)}'. Enable contour fallback or install weights.",
+                )
 
-        sorted_regions = group_and_sort_regions(raw_regions, direction=direction, granularity=granularity)
-        crops = [crop_to_png_base64(dewarp_polygon(rgb, r.polygon)) for r in sorted_regions]
+            sorted_regions = group_and_sort_regions(raw_regions, direction=direction, granularity=granularity)
+            crops = [crop_to_png_base64(dewarp_polygon(rgb, r.polygon)) for r in sorted_regions]
+            return sorted_regions, crops, used_fallback
+
+        sorted_regions, crops, used_fallback = await run_in_threadpool(_run_detect)
 
         return {
             "width": w,
@@ -407,6 +418,13 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
         file: UploadFile = File(...),
         pack_id: str = Form(...),
         detector: Optional[DetectorType] = Form(None),
+        granularity: Optional[DetectionGranularity] = Form(None),
+        text_threshold: Optional[float] = Form(None),
+        link_threshold: Optional[float] = Form(None),
+        low_text: Optional[float] = Form(None),
+        db_thresh: Optional[float] = Form(None),
+        db_box_thresh: Optional[float] = Form(None),
+        db_unclip_ratio: Optional[float] = Form(None),
         backend: Optional[RecognizerBackend] = Form(None),
         use_postprocess: Optional[bool] = Form(None),
         target_lang: str = Form("ru"),
@@ -429,9 +447,20 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid regions_json: {exc}") from exc
 
-        pipeline = TranslationPipeline(settings=s)
+        detection_overrides = {
+            "granularity": granularity,
+            "text_threshold": text_threshold,
+            "link_threshold": link_threshold,
+            "low_text": low_text,
+            "db_thresh": db_thresh,
+            "db_box_thresh": db_box_thresh,
+            "db_unclip_ratio": db_unclip_ratio,
+        }
+
+        pipeline = TranslationPipeline(settings=s, model_manager=application.state.model_manager)
         try:
-            result = pipeline.run(
+            result = await run_in_threadpool(
+                pipeline.run,
                 image=rgb,
                 pack=pack,
                 detector_type=detector,
@@ -441,6 +470,7 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
                 regions_override=regions_override,
                 skip_translation=skip_translation,
                 demo_contour_fallback=demo_contour_fallback,
+                detection_overrides=detection_overrides,
             )
         except (ModelNotInstalledError, ImportError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -535,6 +565,8 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
             }
         )
         configure_runtime_caches(formatted, overwrite=True)
+        if formatted.models_dir != cur.models_dir or formatted.device != cur.device:
+            application.state.model_manager.clear()
         application.state.settings = formatted
         saved_to = save_settings(formatted)
         return {"saved_to": format_display_path(saved_to), "settings": formatted.masked_dump()}
@@ -565,4 +597,13 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
     return application
 
 
-app = create_app()
+_default_app: FastAPI | None = None
+
+
+def __getattr__(name: str) -> Any:
+    global _default_app
+    if name == "app":
+        if _default_app is None:
+            _default_app = create_app()
+        return _default_app
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

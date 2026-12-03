@@ -51,7 +51,7 @@ def serve(
     settings = load_settings()
     configure_runtime_caches(settings)
     console.print(f"[cyan]Starting im_Translator Web UI at http://{host}:{port}[/cyan]")
-    uvicorn.run("im_translator.app.server:app", host=host, port=port, reload=reload)
+    uvicorn.run("im_translator.app.server:create_app", factory=True, host=host, port=port, reload=reload)
 
 
 @app.command("list-packs")

@@ -4,6 +4,7 @@ const state = {
   currentImageObj: null,
   regions: [],
   crops: [],
+  synthPreviewUrl: null,
 };
 
 function $(id) {
@@ -268,26 +269,30 @@ $("detect-canvas").addEventListener("click", (e) => {
   const x = (e.clientX - rect.left) * scaleX;
   const y = (e.clientY - rect.top) * scaleY;
   let changed = false;
-  state.regions.forEach((reg) => {
+  for (let i = state.regions.length - 1; i >= 0; i--) {
+    const reg = state.regions[i];
     if (pointInPoly(x, y, reg.polygon)) {
       reg.enabled = !reg.enabled;
       changed = true;
+      break;
     }
-  });
+  }
   if (changed) drawCanvas();
 });
 
-function renderCrops(crops) {
+function renderCrops(crops, regionIds = null) {
   const strip = $("crops-strip");
   strip.innerHTML = "";
   crops.forEach((b64, idx) => {
+    if (!b64) return;
+    const regId = regionIds && regionIds[idx] !== undefined ? regionIds[idx] : idx;
     const div = document.createElement("div");
     div.className = "crop-item";
     const img = document.createElement("img");
     img.src = `data:image/png;base64,${String(b64).replace(/[^A-Za-z0-9+/=]/g, "")}`;
-    img.alt = `crop ${idx}`;
+    img.alt = `crop ${regId}`;
     const label = document.createElement("div");
-    label.textContent = `Region #${idx}`;
+    label.textContent = `Region #${regId}`;
     div.appendChild(img);
     div.appendChild(label);
     strip.appendChild(div);
@@ -336,6 +341,13 @@ $("btn-run-pipeline").addEventListener("click", async () => {
   fd.append("file", state.currentImageBlob, "input.png");
   fd.append("pack_id", $("rec-pack").value);
   fd.append("detector", $("rec-detector").value);
+  fd.append("granularity", $("rec-granularity").value);
+  fd.append("text_threshold", $("det-text-thresh").value);
+  fd.append("link_threshold", $("det-link-thresh").value);
+  fd.append("low_text", $("det-low-text").value);
+  fd.append("db_thresh", $("det-db-thresh").value);
+  fd.append("db_box_thresh", $("det-db-box-thresh").value);
+  fd.append("db_unclip_ratio", $("det-db-unclip").value);
   fd.append("backend", $("rec-backend").value);
   fd.append("use_postprocess", $("rec-postprocess").checked ? "true" : "false");
   fd.append("target_lang", $("rec-target-lang").value);
@@ -350,6 +362,16 @@ $("btn-run-pipeline").addEventListener("click", async () => {
   if (!res.ok) {
     showBanner($("rec-status"), data.detail || "Pipeline error", "error");
     return;
+  }
+  if (!state.regions.length && Array.isArray(data.regions) && data.regions.length) {
+    state.regions = data.regions.map((rr) => rr.region);
+    drawCanvas();
+  }
+  if (Array.isArray(data.regions) && data.regions.length) {
+    const cropImgs = data.regions.map((rr) => rr.crop_base64);
+    const cropIds = data.regions.map((rr) => rr.region.id);
+    state.crops = cropImgs;
+    renderCrops(cropImgs, cropIds);
   }
   $("out-raw").value = data.raw_full_text || "";
   $("out-post").value = data.postprocessed_full_text || "";
@@ -437,6 +459,10 @@ async function updateSynthPreview() {
   }
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
+  if (state.synthPreviewUrl) {
+    URL.revokeObjectURL(state.synthPreviewUrl);
+  }
+  state.synthPreviewUrl = url;
   $("synth-preview-img").src = url;
 }
 

@@ -193,7 +193,9 @@ class RegionResult(BaseModel):
     raw_text: str = ""
     confidence: float | None = None
     postprocessed_text: str = ""
+    original_script: str = ""
     postprocess_notes: list[str] = Field(default_factory=list)
+    postprocess_metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class PipelineResult(BaseModel):
@@ -204,6 +206,8 @@ class PipelineResult(BaseModel):
     regions: list[RegionResult] = Field(default_factory=list)
     raw_full_text: str = ""
     postprocessed_full_text: str = ""
+    original_script_full_text: str = ""
+    postprocess_notes: list[str] = Field(default_factory=list)
     en_text: str = ""
     target_lang: str = "ru"
     target_text: str = ""
