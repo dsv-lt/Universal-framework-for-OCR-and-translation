@@ -84,15 +84,25 @@ def _apply_geometric_warp(
     padded = cv2.copyMakeBorder(rgba, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(0, 0, 0, 0))
     ph, pw = padded.shape[:2]
 
-    # Shear + rotation
+    # Shear + rotation with canvas expansion so tilted ends are never clipped
     angle = float(rng.uniform(-cfg.rotation_deg, cfg.rotation_deg)) if cfg.rotation_deg > 0 else 0.0
     shear_rad = math.radians(float(rng.uniform(-cfg.shear_deg, cfg.shear_deg))) if cfg.shear_deg > 0 else 0.0
     rot_mat = cv2.getRotationMatrix2D((pw / 2.0, ph / 2.0), angle, 1.0)
     rot_mat[0, 1] += math.tan(shear_rad) * 0.7
+
+    corners = np.array([[0, 0, 1], [pw, 0, 1], [pw, ph, 1], [0, ph, 1]], dtype=np.float32).T
+    transformed = rot_mat @ corners
+    min_x, max_x = float(transformed[0].min()), float(transformed[0].max())
+    min_y, max_y = float(transformed[1].min()), float(transformed[1].max())
+    new_w = max(int(math.ceil(max_x - min_x)), 1)
+    new_h = max(int(math.ceil(max_y - min_y)), 1)
+    rot_mat[0, 2] -= min_x
+    rot_mat[1, 2] -= min_y
+
     warped = cv2.warpAffine(
         padded,
         rot_mat,
-        (pw, ph),
+        (new_w, new_h),
         flags=cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=(0, 0, 0, 0),
@@ -101,9 +111,9 @@ def _apply_geometric_warp(
     # Perspective distortion
     if cfg.perspective_strength > 0.005:
         s = cfg.perspective_strength
-        src = np.array([[0, 0], [pw - 1, 0], [pw - 1, ph - 1], [0, ph - 1]], dtype=np.float32)
-        dx = pw * s * 0.5
-        dy = ph * s * 0.5
+        src = np.array([[0, 0], [new_w - 1, 0], [new_w - 1, new_h - 1], [0, new_h - 1]], dtype=np.float32)
+        dx = new_w * s * 0.5
+        dy = new_h * s * 0.5
         dst = src + np.array(
             [
                 [rng.uniform(0, dx), rng.uniform(0, dy)],
@@ -117,7 +127,7 @@ def _apply_geometric_warp(
         warped = cv2.warpPerspective(
             warped,
             persp,
-            (pw, ph),
+            (new_w, new_h),
             flags=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_CONSTANT,
             borderValue=(0, 0, 0, 0),
@@ -179,7 +189,9 @@ def apply_augmentations(
         ox = 0 if from_left else max(0, ww - occ_w)
         oy = int(gen.integers(0, max(1, wh - occ_h)))
         occ_col = np.array([gen.integers(55, 115), gen.integers(45, 95), gen.integers(40, 85)], dtype=np.float32)
-        composed[oy : oy + occ_h, ox : ox + occ_w] = occ_col
+        composed[oy : oy + occ_h, ox : ox + occ_w] = (
+            composed[oy : oy + occ_h, ox : ox + occ_w] * 0.5 + occ_col * 0.5
+        )
 
     # Lighting gradient / glare
     if cfg.lighting_variation > 0.01:

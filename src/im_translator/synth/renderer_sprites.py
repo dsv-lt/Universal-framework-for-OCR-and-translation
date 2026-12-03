@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import unicodedata
 from pathlib import Path
 from typing import Iterable
 
@@ -73,6 +74,20 @@ class SpriteGlyphRenderer:
             return sprite.resize((target_w, target_h), Image.Resampling.BICUBIC)
         return sprite.copy()
 
+    def _cluster_line(self, line: str) -> list[list[str]]:
+        """Group base characters with any following combining marks so RTL reversal preserves attachments."""
+        clusters: list[list[str]] = []
+        for ch in line:
+            entry = self._lookup_entry(ch) if not ch.isspace() else None
+            is_comb = (not ch.isspace()) and (
+                (entry is not None and entry.is_combining) or unicodedata.combining(ch) > 0
+            )
+            if is_comb and clusters and not clusters[-1][0].isspace():
+                clusters[-1].append(ch)
+            else:
+                clusters.append([ch])
+        return clusters
+
     def render_text(
         self,
         text: str,
@@ -125,7 +140,11 @@ class SpriteGlyphRenderer:
                 cursor_x = padding
                 baseline_y = padding + line_idx * line_step
                 last_box = None
-                chars: Iterable[str] = reversed(line) if self.direction == WritingDirection.RTL else line
+                clusters = self._cluster_line(line)
+                ordered_clusters: Iterable[list[str]] = (
+                    reversed(clusters) if self.direction == WritingDirection.RTL else clusters
+                )
+                chars: Iterable[str] = (ch for cluster in ordered_clusters for ch in cluster)
                 for ch in chars:
                     if ch.isspace():
                         cursor_x += space_adv

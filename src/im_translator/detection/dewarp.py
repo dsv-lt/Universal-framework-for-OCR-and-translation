@@ -44,11 +44,11 @@ def dewarp_polygon(
 
     width_top = float(np.linalg.norm(tr - tl))
     width_bottom = float(np.linalg.norm(br - bl))
-    dst_w = max(int(round(max(width_top, width_bottom))), 1)
+    dst_w = max(int(round(max(width_top, width_bottom))), 2)
 
     height_left = float(np.linalg.norm(bl - tl))
     height_right = float(np.linalg.norm(br - tr))
-    dst_h = max(int(round(max(height_left, height_right))), 1)
+    dst_h = max(int(round(max(height_left, height_right))), 2)
 
     pad = max(int(padding), 0)
     dst = np.array(

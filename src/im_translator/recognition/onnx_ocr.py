@@ -77,33 +77,57 @@ class OnnxOCRRecognizer(TextRecognizer):
         self._sessions[key] = session
         return session
 
-    def preprocess_crop(self, crop: np.ndarray, channels: int = 3) -> np.ndarray:
-        """Aspect-ratio-preserving resize to target height and pad to max_width."""
+    def preprocess_crop(self, crop: np.ndarray, channels: int = 3, dynamic_width: bool = False) -> np.ndarray:
+        """Aspect-ratio-preserving resize to target height and pad to target/dynamic width."""
         h, w = crop.shape[:2]
         scale = self.img_height / max(float(h), 1.0)
-        new_w = max(1, min(self.max_width, int(round(w * scale))))
-        resized = cv2.resize(crop, (new_w, self.img_height), interpolation=cv2.INTER_CUBIC)
+        scaled_w = max(1, int(round(w * scale)))
+
+        if dynamic_width:
+            canvas_w = max(self.max_width, min(2048, scaled_w))
+            new_w = min(canvas_w, scaled_w)
+            new_h = self.img_height
+        else:
+            canvas_w = self.max_width
+            if scaled_w <= self.max_width:
+                new_w = scaled_w
+                new_h = self.img_height
+            else:
+                # Preserve aspect ratio within fixed width instead of crushing horizontally
+                fit_scale = self.max_width / max(float(w), 1.0)
+                new_w = self.max_width
+                new_h = max(1, min(self.img_height, int(round(h * fit_scale))))
+
+        resized = cv2.resize(crop, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
         if channels == 1 and resized.ndim == 3:
             resized = cv2.cvtColor(resized, cv2.COLOR_RGB2GRAY)[:, :, None]
 
-        canvas = np.zeros((self.img_height, self.max_width, channels), dtype=np.float32)
+        canvas = np.zeros((self.img_height, canvas_w, channels), dtype=np.float32)
         if resized.ndim == 2:
             resized = resized[:, :, None]
-        canvas[:, :new_w, :] = (resized.astype(np.float32) / 255.0 - 0.5) / 0.5
+        y_off = (self.img_height - new_h) // 2
+        canvas[y_off : y_off + new_h, :new_w, :] = (resized.astype(np.float32) / 255.0 - 0.5) / 0.5
         tensor = np.transpose(canvas, (2, 0, 1))[None, ...]
         return tensor.astype(np.float32)
 
     @staticmethod
-    def ctc_greedy_decode(logits: np.ndarray, charset: str, blank_idx: int = 0) -> tuple[str, float]:
-        """Decode (T, C) CTC logits into text and mean token probability."""
+    def _softmax_logits(logits: np.ndarray, charset: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         arr = np.asarray(logits, dtype=np.float32)
         if arr.ndim == 3:
             arr = arr[0]
-        # Softmax along class axis
+        expected_classes = len(charset) + 1
+        if arr.shape[-1] != expected_classes:
+            raise ValueError(
+                f"ONNX OCR logit class dimension {arr.shape[-1]} does not match len(charset)+1 ({expected_classes})."
+            )
         shifted = arr - np.max(arr, axis=-1, keepdims=True)
         probs = np.exp(shifted) / np.sum(np.exp(shifted), axis=-1, keepdims=True)
-        best_indices = np.argmax(probs, axis=-1)
-        best_probs = np.max(probs, axis=-1)
+        return arr, np.argmax(probs, axis=-1), np.max(probs, axis=-1)
+
+    @staticmethod
+    def ctc_greedy_decode(logits: np.ndarray, charset: str, blank_idx: int = 0) -> tuple[str, float]:
+        """Decode (T, C) CTC logits into text and mean token probability."""
+        _, best_indices, best_probs = OnnxOCRRecognizer._softmax_logits(logits, charset)
 
         chars: list[str] = []
         confidences: list[float] = []
@@ -119,6 +143,24 @@ class OnnxOCRRecognizer(TextRecognizer):
         mean_conf = float(sum(confidences) / len(confidences)) if confidences else 0.0
         return "".join(chars), round(mean_conf, 4)
 
+    @staticmethod
+    def autoregressive_greedy_decode(logits: np.ndarray, charset: str, eos_idx: int = 0) -> tuple[str, float]:
+        """Decode (T, C) autoregressive (e.g. PARSeq) logits preserving repeated characters."""
+        _, best_indices, best_probs = OnnxOCRRecognizer._softmax_logits(logits, charset)
+
+        chars: list[str] = []
+        confidences: list[float] = []
+        for idx, prob in zip(best_indices.tolist(), best_probs.tolist()):
+            if idx == eos_idx:
+                break
+            char_pos = idx - 1 if eos_idx == 0 else idx
+            if 0 <= char_pos < len(charset):
+                chars.append(charset[char_pos])
+                confidences.append(float(prob))
+
+        mean_conf = float(sum(confidences) / len(confidences)) if confidences else 0.0
+        return "".join(chars), round(mean_conf, 4)
+
     def recognize(self, crops: list[np.ndarray], pack: LoadedPack) -> list[RecognitionOutput]:
         if not crops:
             return []
@@ -128,18 +170,23 @@ class OnnxOCRRecognizer(TextRecognizer):
         input_name = input_meta.name
         shape = input_meta.shape
         channels = shape[1] if len(shape) == 4 and isinstance(shape[1], int) else 3
+        dynamic_width = len(shape) == 4 and not isinstance(shape[3], int)
+        decoder_mode = pack.manifest.recognition.onnx_decoder
 
         results: list[RecognitionOutput] = []
         for crop in crops:
-            tensor = self.preprocess_crop(crop, channels=channels)
+            tensor = self.preprocess_crop(crop, channels=channels, dynamic_width=dynamic_width)
             logits = session.run(None, {input_name: tensor})[0]
-            text, conf = self.ctc_greedy_decode(logits, pack.manifest.script.charset)
+            if decoder_mode == "autoregressive":
+                text, conf = self.autoregressive_greedy_decode(logits, pack.manifest.script.charset)
+            else:
+                text, conf = self.ctc_greedy_decode(logits, pack.manifest.script.charset)
             results.append(
                 RecognitionOutput(
                     text=text,
                     confidence=conf,
                     backend=self.backend_name,
-                    raw_metadata={"model_path": str(model_path)},
+                    raw_metadata={"model_path": str(model_path), "decoder": decoder_mode},
                 )
             )
         return results

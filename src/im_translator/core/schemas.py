@@ -118,6 +118,7 @@ class RecognitionConfig(BaseModel):
 
     default_backend: RecognizerBackend = RecognizerBackend.ONNX_OCR
     onnx_model_path: str | None = None
+    onnx_decoder: Literal["ctc", "autoregressive"] = "ctc"
     vlm_base_model: str | None = "Qwen/Qwen2.5-VL-3B-Instruct"
     vlm_adapter_path: str | None = None
     vlm_prompt: str = "Transcribe the text shown in the image accurately. Output only the transcribed text."
