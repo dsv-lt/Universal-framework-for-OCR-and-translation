@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -40,6 +40,22 @@ class AppSettings(BaseModel):
     llm_api_key: str = "not-needed"
     llm_model: str = "local-model"
     default_target_lang: str = "ru"
+    allow_unsafe_postprocess: bool = False
+    trusted_pack_ids: list[str] = Field(default_factory=lambda: ["_example_demo", "mt_hl"])
+
+    @property
+    def effective_llm_api_key(self) -> str:
+        """Return configured API key or fall back to IM_TRANSLATOR_LLM_API_KEY env var."""
+        if self.llm_api_key in ("", "not-needed"):
+            return os.environ.get("IM_TRANSLATOR_LLM_API_KEY") or self.llm_api_key
+        return self.llm_api_key
+
+    def masked_dump(self) -> dict[str, Any]:
+        """Serialize settings with any real API key masked for UI/API responses."""
+        data = self.model_dump(mode="json")
+        if self.llm_api_key not in ("", "not-needed"):
+            data["llm_api_key"] = "********"
+        return data
 
     @property
     def packs_path(self) -> Path:
@@ -58,11 +74,17 @@ class AppSettings(BaseModel):
         return detect_project_root() / "docs" / "templates"
 
 
-def configure_runtime_caches(settings: AppSettings) -> None:
+def configure_runtime_caches(settings: AppSettings, *, overwrite: bool = False) -> None:
     """Point HF Hub and PyTorch caches inside models_dir (e.g. D:\\ai\\im_Translator\\models)."""
     models_root = settings.models_path
-    os.environ.setdefault("HF_HOME", str(models_root / "hf_cache"))
-    os.environ.setdefault("TORCH_HOME", str(models_root / "torch_cache"))
+    hf_home = str(models_root / "hf_cache")
+    torch_home = str(models_root / "torch_cache")
+    if overwrite:
+        os.environ["HF_HOME"] = hf_home
+        os.environ["TORCH_HOME"] = torch_home
+    else:
+        os.environ.setdefault("HF_HOME", hf_home)
+        os.environ.setdefault("TORCH_HOME", torch_home)
 
 
 def get_config_path() -> Path:
@@ -90,4 +112,9 @@ def save_settings(settings: AppSettings, config_path: Path | None = None) -> Pat
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as fh:
         yaml.safe_dump(settings.model_dump(mode="json"), fh, sort_keys=False, allow_unicode=True)
+    if os.name == "posix":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
     return path

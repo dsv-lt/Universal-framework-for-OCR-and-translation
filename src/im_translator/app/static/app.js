@@ -10,6 +10,15 @@ function $(id) {
   return document.getElementById(id);
 }
 
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function showBanner(el, msg, kind = "info") {
   el.textContent = msg;
   el.className = `status-banner ${kind}`;
@@ -83,17 +92,17 @@ async function refreshPacks() {
       <div>
         <div>
           <span class="badge ${p.valid ? "valid" : "invalid"}">${p.valid ? "VALID" : "INVALID"}</span>
-          <strong>${p.name}</strong> <code>${p.id}</code>
+          <strong>${escapeHtml(p.name)}</strong> <code>${escapeHtml(p.id)}</code>
         </div>
         <div class="muted mt-12" style="margin-top:4px;">
-          class: <code>${p.language_class || "?"}</code> ·
-          renderer: <code>${p.renderer || "?"}</code> ·
-          detector: <code>${p.default_detector || "?"}</code> ·
+          class: <code>${escapeHtml(p.language_class || "?")}</code> ·
+          renderer: <code>${escapeHtml(p.renderer || "?")}</code> ·
+          detector: <code>${escapeHtml(p.default_detector || "?")}</code> ·
           postprocess: <code>${p.postprocess_enabled ? "on" : "off"}</code>
         </div>
       </div>
       <div class="row-actions" style="margin-top:0;">
-        <button class="btn btn-secondary btn-inspect" data-id="${p.id}">Validate / Inspect</button>
+        <button class="btn btn-secondary btn-inspect" data-id="${escapeHtml(p.id)}">Validate / Inspect</button>
       </div>
     `;
     listEl.appendChild(card);
@@ -145,17 +154,18 @@ async function inspectPack(packId) {
   const rows = (val.issues || [])
     .map(
       (i) =>
-        `<tr><td><code>${i.level.toUpperCase()}</code></td><td><code>${i.file}</code></td><td>${i.message}</td></tr>`
+        `<tr><td><code>${escapeHtml(String(i.level || "").toUpperCase())}</code></td><td><code>${escapeHtml(i.file)}</code></td><td>${escapeHtml(i.message)}</td></tr>`
     )
     .join("");
   container.innerHTML = `
     <div>
       <span class="badge ${val.valid ? "valid" : "invalid"}">${val.valid ? "VALID" : "INVALID"}</span>
-      <strong>${val.pack_id}</strong> · Glossary entries: <strong>${data.glossary_count ?? 0}</strong>
+      <strong>${escapeHtml(val.pack_id)}</strong> · Glossary entries: <strong>${Number(data.glossary_count ?? 0)}</strong>
     </div>
     ${rows ? `<table class="issue-table"><thead><tr><th>Level</th><th>File</th><th>Message</th></tr></thead><tbody>${rows}</tbody></table>` : "<p class='muted'>Нет замечаний.</p>"}
-    <pre class="code-box mt-12">${JSON.stringify(data.manifest, null, 2)}</pre>
+    <pre class="code-box mt-12"></pre>
   `;
+  container.querySelector("pre.code-box").textContent = JSON.stringify(data.manifest, null, 2);
 }
 
 // Image loading & interactive canvas
@@ -273,7 +283,13 @@ function renderCrops(crops) {
   crops.forEach((b64, idx) => {
     const div = document.createElement("div");
     div.className = "crop-item";
-    div.innerHTML = `<img src="data:image/png;base64,${b64}" alt="crop ${idx}" /><div>Region #${idx}</div>`;
+    const img = document.createElement("img");
+    img.src = `data:image/png;base64,${String(b64).replace(/[^A-Za-z0-9+/=]/g, "")}`;
+    img.alt = `crop ${idx}`;
+    const label = document.createElement("div");
+    label.textContent = `Region #${idx}`;
+    div.appendChild(img);
+    div.appendChild(label);
     strip.appendChild(div);
   });
 }

@@ -11,6 +11,37 @@ from pathlib import Path
 _WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
 _WIN_DRIVE_ROOT_RE = re.compile(r"^([A-Za-z]):$")
 _WSL_MNT_RE = re.compile(r"^/mnt/([a-zA-Z])(?:/(.*))?$")
+PACK_ID_RE = re.compile(r"^[a-z0-9_-]+$")
+
+__all__ = [
+    "PACK_ID_RE",
+    "format_display_path",
+    "is_wsl",
+    "normalize_user_path",
+    "safe_resolve_under",
+    "validate_pack_id",
+    "win_to_wsl_path",
+    "wsl_to_win_path",
+]
+
+
+def validate_pack_id(pack_id: str) -> str:
+    """Validate that a Language Pack ID contains only safe characters `[a-z0-9_-]`."""
+    if not PACK_ID_RE.fullmatch(pack_id):
+        raise ValueError(f"Invalid pack_id {pack_id!r}: only [a-z0-9_-] allowed.")
+    return pack_id
+
+
+def safe_resolve_under(base_dir: Path, user_rel_path: str | Path) -> Path:
+    """Resolve a relative path strictly inside `base_dir`, rejecting traversal or absolute paths."""
+    root = base_dir.resolve()
+    candidate = Path(user_rel_path)
+    if candidate.is_absolute():
+        raise ValueError(f"Absolute paths are not permitted inside a pack: {user_rel_path!r}")
+    resolved = (root / candidate).resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"Path escapes base directory '{root}': {user_rel_path!r}")
+    return resolved
 
 
 @lru_cache(maxsize=1)

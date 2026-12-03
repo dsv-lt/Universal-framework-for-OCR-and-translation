@@ -7,6 +7,7 @@ import os
 import random
 import re
 import shutil
+import tempfile
 import unicodedata
 from pathlib import Path
 
@@ -246,11 +247,6 @@ def main() -> None:
         shutil.rmtree(DATASET_DIR)
     DATASET_DIR.mkdir(parents=True, exist_ok=True)
 
-    tmp_root = Path("/tmp/mt_hl_build")
-    if tmp_root.exists():
-        shutil.rmtree(tmp_root)
-    tmp_root.mkdir(parents=True, exist_ok=True)
-
     print("Loading packs/mt_hl ...", flush=True)
     _ = load_pack(PACK_DIR)
 
@@ -285,10 +281,11 @@ def main() -> None:
         padding=44,
     )
 
-    # 3,600 train (70% line = 2520, 30% block = 1080); 200 val (140 line, 60 block)
-    train_rows = _build_split(train_corpus, aug_cfg, n_line=2520, n_block=1080, split_name="train", seed=42, tmp_root=tmp_root)
-    val_rows = _build_split(val_corpus, aug_cfg, n_line=140, n_block=60, split_name="val", seed=4242, tmp_root=tmp_root)
-    shutil.rmtree(tmp_root, ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix="mt_hl_build_") as tmp_dir_str:
+        tmp_root = Path(tmp_dir_str)
+        # 3,600 train (70% line = 2520, 30% block = 1080); 200 val (140 line, 60 block)
+        train_rows = _build_split(train_corpus, aug_cfg, n_line=2520, n_block=1080, split_name="train", seed=42, tmp_root=tmp_root)
+        val_rows = _build_split(val_corpus, aug_cfg, n_line=140, n_block=60, split_name="val", seed=4242, tmp_root=tmp_root)
 
     (DATASET_DIR / "train.jsonl").write_text(
         "\n".join(json.dumps(r, ensure_ascii=False) for r in train_rows) + "\n",

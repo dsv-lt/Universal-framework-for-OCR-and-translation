@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image
 
 from im_translator.core.pack_loader import LoadedPack
+from im_translator.core.paths import safe_resolve_under
 from im_translator.core.schemas import (
     GlyphMetaEntry,
     GlyphsMetaConfig,
@@ -36,7 +37,7 @@ class SpriteGlyphRenderer:
     def from_pack(cls, pack: LoadedPack) -> "SpriteGlyphRenderer":
         if pack.manifest.script.glyphs_dir is None:
             raise ValueError(f"Pack '{pack.pack_id}' does not define script.glyphs_dir")
-        glyphs_dir = (pack.path / pack.manifest.script.glyphs_dir).resolve()
+        glyphs_dir = safe_resolve_under(pack.path, pack.manifest.script.glyphs_dir)
         meta = pack.glyphs_meta or GlyphsMetaConfig()
         return cls(
             glyphs_dir=glyphs_dir,
@@ -57,7 +58,7 @@ class SpriteGlyphRenderer:
 
     def _load_sprite(self, rel_path: str) -> Image.Image:
         if rel_path not in self._cache:
-            full_path = (self.glyphs_dir / rel_path).resolve()
+            full_path = safe_resolve_under(self.glyphs_dir, rel_path)
             with Image.open(full_path) as img:
                 self._cache[rel_path] = img.convert("RGBA")
         return self._cache[rel_path]

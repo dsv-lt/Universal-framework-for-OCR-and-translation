@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
-import inspect
 import json
 import shutil
 from dataclasses import dataclass, field
@@ -14,6 +14,7 @@ import yaml
 from PIL import Image, ImageFont
 from pydantic import ValidationError
 
+from im_translator.core.paths import safe_resolve_under, validate_pack_id
 from im_translator.core.schemas import (
     GlossaryEntry,
     GlyphsMetaConfig,
@@ -40,20 +41,26 @@ class LoadedPack:
     glossary: list[GlossaryEntry] = field(default_factory=list)
     grammar_text: str = ""
     postprocess_fn: PostprocessFn | None = None
+    postprocess_module_path: Path | None = None
 
     @property
     def pack_id(self) -> str:
         return self.manifest.id
 
+    @property
+    def has_postprocess_module(self) -> bool:
+        return self.postprocess_fn is not None or (
+            self.postprocess_module_path is not None and self.postprocess_module_path.is_file()
+        )
+
     def resolve_path(self, rel_or_abs: str | None) -> Path | None:
         if not rel_or_abs:
             return None
-        candidate = Path(rel_or_abs)
-        if candidate.is_absolute():
-            return candidate
-        return (self.path / candidate).resolve()
+        return safe_resolve_under(self.path, rel_or_abs)
 
     def apply_postprocess(self, raw_text: str, context: dict[str, Any] | None = None) -> PostprocessResult:
+        if self.postprocess_fn is None and self.postprocess_module_path is not None and self.postprocess_module_path.is_file():
+            self.postprocess_fn = _load_postprocess_fn(self.postprocess_module_path)
         if self.postprocess_fn is None:
             return PostprocessResult(text=raw_text, original_script=raw_text)
         result = self.postprocess_fn(raw_text, context or {})
@@ -105,8 +112,42 @@ def _load_postprocess_fn(module_path: Path) -> PostprocessFn:
     return fn
 
 
-def load_pack(pack_dir: Path) -> LoadedPack:
-    """Load a Language Pack from disk without ignoring structural errors."""
+def _validate_postprocess_ast(mod_path: Path, mod_rel: str, issues: list[ValidationIssue]) -> None:
+    """Statically validate postprocess.py syntax and `transform` signature without executing code."""
+    try:
+        source = mod_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(mod_path))
+    except (OSError, SyntaxError, UnicodeDecodeError) as exc:
+        issues.append(ValidationIssue(level="error", file=mod_rel, message=f"Invalid postprocess module: {exc}"))
+        return
+
+    transform_defs = [
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "transform"
+    ]
+    if not transform_defs:
+        issues.append(
+            ValidationIssue(
+                level="error",
+                file=mod_rel,
+                message="Module must define a top-level 'def transform(raw_text, context=None)' function.",
+            )
+        )
+        return
+
+    fn_node = transform_defs[0]
+    total_pos_args = len(fn_node.args.posonlyargs) + len(fn_node.args.args)
+    if total_pos_args < 1 and fn_node.args.vararg is None:
+        issues.append(
+            ValidationIssue(
+                level="error",
+                file=mod_rel,
+                message="transform() must accept at least (raw_text, context=None).",
+            )
+        )
+
+
+def load_pack(pack_dir: Path, *, load_postprocess_code: bool = False) -> LoadedPack:
+    """Load a Language Pack from disk without executing untrusted postprocess code unless requested."""
     pack_dir = pack_dir.resolve()
     manifest_path = pack_dir / "manifest.yaml"
     if not manifest_path.is_file():
@@ -116,27 +157,30 @@ def load_pack(pack_dir: Path) -> LoadedPack:
 
     glyphs_meta: GlyphsMetaConfig | None = None
     if manifest.script.renderer == RendererType.SPRITES and manifest.script.glyphs_meta:
-        meta_path = (pack_dir / manifest.script.glyphs_meta).resolve()
+        meta_path = safe_resolve_under(pack_dir, manifest.script.glyphs_meta)
         if meta_path.is_file():
             glyphs_meta = GlyphsMetaConfig.model_validate(_load_yaml_dict(meta_path))
 
     glossary: list[GlossaryEntry] = []
     if manifest.translation.glossary_path:
-        glossary_path = (pack_dir / manifest.translation.glossary_path).resolve()
+        glossary_path = safe_resolve_under(pack_dir, manifest.translation.glossary_path)
         if glossary_path.is_file():
             glossary = _load_glossary_entries(glossary_path)
 
     grammar_text = ""
     if manifest.translation.grammar_path:
-        grammar_path = (pack_dir / manifest.translation.grammar_path).resolve()
+        grammar_path = safe_resolve_under(pack_dir, manifest.translation.grammar_path)
         if grammar_path.is_file():
             grammar_text = grammar_path.read_text(encoding="utf-8")
 
     postprocess_fn: PostprocessFn | None = None
-    if manifest.postprocess.enabled and manifest.postprocess.module_path:
-        mod_path = (pack_dir / manifest.postprocess.module_path).resolve()
+    postprocess_module_path: Path | None = None
+    if manifest.postprocess.module_path:
+        mod_path = safe_resolve_under(pack_dir, manifest.postprocess.module_path)
         if mod_path.is_file():
-            postprocess_fn = _load_postprocess_fn(mod_path)
+            postprocess_module_path = mod_path
+            if load_postprocess_code and manifest.postprocess.enabled:
+                postprocess_fn = _load_postprocess_fn(mod_path)
 
     return LoadedPack(
         path=pack_dir,
@@ -145,13 +189,23 @@ def load_pack(pack_dir: Path) -> LoadedPack:
         glossary=glossary,
         grammar_text=grammar_text,
         postprocess_fn=postprocess_fn,
+        postprocess_module_path=postprocess_module_path,
     )
 
 
 def _validate_sprites(pack_dir: Path, manifest: PackManifest, issues: list[ValidationIssue]) -> None:
-    glyphs_dir = (pack_dir / (manifest.script.glyphs_dir or "glyphs")).resolve()
+    glyphs_rel = manifest.script.glyphs_dir or "glyphs"
     meta_rel = manifest.script.glyphs_meta or "glyphs_meta.yaml"
-    meta_path = (pack_dir / meta_rel).resolve()
+    try:
+        glyphs_dir = safe_resolve_under(pack_dir, glyphs_rel)
+    except ValueError as exc:
+        issues.append(ValidationIssue(level="error", file=str(glyphs_rel), message=str(exc)))
+        return
+    try:
+        meta_path = safe_resolve_under(pack_dir, meta_rel)
+    except ValueError as exc:
+        issues.append(ValidationIssue(level="error", file=meta_rel, message=str(exc)))
+        return
 
     if not glyphs_dir.is_dir():
         issues.append(ValidationIssue(level="error", file=str(manifest.script.glyphs_dir), message="Glyphs directory does not exist."))
@@ -171,7 +225,11 @@ def _validate_sprites(pack_dir: Path, manifest: PackManifest, issues: list[Valid
 
     for symbol, entry in meta.glyphs.items():
         for rel_file in entry.files:
-            sprite_path = (glyphs_dir / rel_file).resolve()
+            try:
+                sprite_path = safe_resolve_under(glyphs_dir, rel_file)
+            except ValueError as exc:
+                issues.append(ValidationIssue(level="error", file=rel_file, message=f"Unsafe sprite path for glyph '{symbol}': {exc}"))
+                continue
             if not sprite_path.is_file():
                 issues.append(ValidationIssue(level="error", file=f"{manifest.script.glyphs_dir}/{rel_file}", message=f"Missing sprite file for glyph '{symbol}'."))
                 continue
@@ -199,7 +257,11 @@ def _validate_sprites(pack_dir: Path, manifest: PackManifest, issues: list[Valid
 
 def _validate_font(pack_dir: Path, manifest: PackManifest, issues: list[ValidationIssue]) -> None:
     font_rel = manifest.script.font_path or "font.ttf"
-    font_path = (pack_dir / font_rel).resolve()
+    try:
+        font_path = safe_resolve_under(pack_dir, font_rel)
+    except ValueError as exc:
+        issues.append(ValidationIssue(level="error", file=font_rel, message=str(exc)))
+        return
     if not font_path.is_file():
         issues.append(ValidationIssue(level="error", file=font_rel, message=f"Font file '{font_rel}' does not exist."))
         return
@@ -243,34 +305,37 @@ def validate_pack(pack_dir: Path) -> ValidationReport:
 
     if manifest.postprocess.enabled:
         mod_rel = manifest.postprocess.module_path or "postprocess.py"
-        mod_path = (pack_dir / mod_rel).resolve()
-        if not mod_path.is_file():
-            issues.append(ValidationIssue(level="error", file=mod_rel, message="postprocess.enabled is true, but postprocess module file is missing."))
-        else:
-            try:
-                fn = _load_postprocess_fn(mod_path)
-                sig = inspect.signature(fn)
-                if len(sig.parameters) < 1:
-                    issues.append(ValidationIssue(level="error", file=mod_rel, message="transform() must accept at least (raw_text, context=None)."))
-            except Exception as exc:
-                issues.append(ValidationIssue(level="error", file=mod_rel, message=f"Invalid postprocess module: {exc}"))
+        try:
+            mod_path = safe_resolve_under(pack_dir, mod_rel)
+            if not mod_path.is_file():
+                issues.append(ValidationIssue(level="error", file=mod_rel, message="postprocess.enabled is true, but postprocess module file is missing."))
+            else:
+                _validate_postprocess_ast(mod_path, mod_rel, issues)
+        except ValueError as exc:
+            issues.append(ValidationIssue(level="error", file=mod_rel, message=str(exc)))
     else:
         issues.append(ValidationIssue(level="info", file="manifest.yaml", message="Intermediate postprocess layer is disabled (direct OCR -> Translator)."))
 
     if manifest.translation.glossary_path:
-        g_path = (pack_dir / manifest.translation.glossary_path).resolve()
-        if not g_path.is_file():
-            issues.append(ValidationIssue(level="warning", file=manifest.translation.glossary_path, message="Glossary file configured in manifest was not found."))
-        else:
-            try:
-                _load_glossary_entries(g_path)
-            except Exception as exc:
-                issues.append(ValidationIssue(level="error", file=manifest.translation.glossary_path, message=f"Invalid glossary JSON: {exc}"))
+        try:
+            g_path = safe_resolve_under(pack_dir, manifest.translation.glossary_path)
+            if not g_path.is_file():
+                issues.append(ValidationIssue(level="warning", file=manifest.translation.glossary_path, message="Glossary file configured in manifest was not found."))
+            else:
+                try:
+                    _load_glossary_entries(g_path)
+                except Exception as exc:
+                    issues.append(ValidationIssue(level="error", file=manifest.translation.glossary_path, message=f"Invalid glossary JSON: {exc}"))
+        except ValueError as exc:
+            issues.append(ValidationIssue(level="error", file=manifest.translation.glossary_path, message=str(exc)))
 
     if manifest.translation.grammar_path:
-        gr_path = (pack_dir / manifest.translation.grammar_path).resolve()
-        if not gr_path.is_file():
-            issues.append(ValidationIssue(level="warning", file=manifest.translation.grammar_path, message="Grammar markdown file configured in manifest was not found."))
+        try:
+            gr_path = safe_resolve_under(pack_dir, manifest.translation.grammar_path)
+            if not gr_path.is_file():
+                issues.append(ValidationIssue(level="warning", file=manifest.translation.grammar_path, message="Grammar markdown file configured in manifest was not found."))
+        except ValueError as exc:
+            issues.append(ValidationIssue(level="error", file=manifest.translation.grammar_path, message=str(exc)))
 
     has_errors = any(item.level == "error" for item in issues)
     return ValidationReport(pack_id=pack_id, pack_dir=str(pack_dir), valid=not has_errors, issues=issues)
@@ -287,7 +352,8 @@ def create_pack_from_templates(
     templates_dir: Path | None = None,
 ) -> Path:
     """Scaffold a new Language Pack directory from docs/templates/."""
-    pack_dir = (packs_dir / pack_id).resolve()
+    validate_pack_id(pack_id)
+    pack_dir = safe_resolve_under(packs_dir, pack_id)
     if pack_dir.exists():
         raise FileExistsError(f"Pack directory already exists: {pack_dir}")
 

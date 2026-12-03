@@ -7,6 +7,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, features
 
 from im_translator.core.pack_loader import LoadedPack
+from im_translator.core.paths import safe_resolve_under
 from im_translator.core.schemas import WritingDirection
 
 
@@ -30,7 +31,7 @@ class FontGlyphRenderer:
     def from_pack(cls, pack: LoadedPack, font_size: int = 56) -> "FontGlyphRenderer":
         if not pack.manifest.script.font_path:
             raise ValueError(f"Pack '{pack.pack_id}' does not define script.font_path")
-        font_path = (pack.path / pack.manifest.script.font_path).resolve()
+        font_path = safe_resolve_under(pack.path, pack.manifest.script.font_path)
         if not font_path.is_file():
             raise FileNotFoundError(f"Font file not found at '{font_path}'")
         return cls(

@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import io
+import ipaddress
 import json
+import os
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import ParseResult, urlparse
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from im_translator import __version__
 from im_translator.core.pack_loader import (
@@ -20,6 +24,12 @@ from im_translator.core.pack_loader import (
     discover_packs,
     load_pack,
     validate_pack,
+)
+from im_translator.core.paths import (
+    format_display_path,
+    normalize_user_path,
+    safe_resolve_under,
+    validate_pack_id,
 )
 from im_translator.core.pipeline import TranslationPipeline
 from im_translator.core.schemas import (
@@ -32,7 +42,6 @@ from im_translator.core.schemas import (
     RendererType,
     WritingDirection,
 )
-from im_translator.core.paths import format_display_path, normalize_user_path
 from im_translator.core.settings import (
     AppSettings,
     configure_runtime_caches,
@@ -61,6 +70,8 @@ from im_translator.training.train_vlm_lora import prepare_vlm_lora_training
 from im_translator.translation.client import OpenAICompatibleClient
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_IMAGE_PIXELS = 25_000_000
 
 
 class ValidatePackRequest(BaseModel):
@@ -79,7 +90,7 @@ class CreatePackRequest(BaseModel):
 
 class SynthPreviewRequest(BaseModel):
     pack_id: str
-    text: str = "hello world"
+    text: str = Field(default="hello world", min_length=1, max_length=500)
     renderer_override: Optional[RendererType] = None
     augmentation: AugmentationConfig = AugmentationConfig()
     seed: int = 42
@@ -100,10 +111,67 @@ class TrainPlanRequest(BaseModel):
     epochs: int = 10
 
 
+def _resolve_pack_dir(packs_path: Path, pack_id: str) -> Path:
+    try:
+        validate_pack_id(pack_id)
+        return safe_resolve_under(packs_path, pack_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _validate_http_url(url: str) -> ParseResult:
+    parsed = urlparse(url.strip())
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="LLM URL must be a valid http:// or https:// URL.")
+    host = parsed.hostname.lower()
+    if host in ("169.254.169.254", "metadata.google.internal"):
+        raise HTTPException(status_code=400, detail=f"Blocked metadata host: {host}")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local:
+            raise HTTPException(status_code=400, detail=f"Blocked link-local IP: {host}")
+    except ValueError:
+        pass
+    return parsed
+
+
+def _same_url_origin(a: str, b: str) -> bool:
+    pa = urlparse(a.strip())
+    pb = urlparse(b.strip())
+    if not pa.hostname or not pb.hostname:
+        return False
+    def_port_a = pa.port or (443 if pa.scheme.lower() == "https" else 80)
+    def_port_b = pb.port or (443 if pb.scheme.lower() == "https" else 80)
+    return (
+        pa.scheme.lower() == pb.scheme.lower()
+        and pa.hostname.lower() == pb.hostname.lower()
+        and def_port_a == def_port_b
+    )
+
+
+async def _read_upload_limited(file: UploadFile) -> bytes:
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Uploaded file exceeds maximum allowed size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
+        )
+    return data
+
+
 def _read_upload_rgb(data: bytes) -> np.ndarray:
     try:
         with Image.open(io.BytesIO(data)) as img:
+            if img.width * img.height > MAX_IMAGE_PIXELS:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Image pixel count ({img.width}x{img.height}) exceeds limit of {MAX_IMAGE_PIXELS} pixels.",
+                )
             return np.asarray(img.convert("RGB"), dtype=np.uint8)
+    except HTTPException:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise HTTPException(status_code=413, detail=f"Image exceeds decompression limits: {exc}") from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid image upload: {exc}") from exc
 
@@ -114,6 +182,28 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
     initial_settings = settings_override or load_settings()
     configure_runtime_caches(initial_settings)
     application.state.settings = initial_settings
+
+    allowed_hosts = ["127.0.0.1", "localhost", "::1", "[::1]", "testserver"]
+    extra_hosts = os.environ.get("IM_TRANSLATOR_ALLOWED_HOSTS", "")
+    for item in extra_hosts.split(","):
+        cleaned_host = item.strip()
+        if cleaned_host and cleaned_host not in allowed_hosts:
+            allowed_hosts.append(cleaned_host)
+    application.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
+
+    @application.middleware("http")
+    async def verify_same_origin(request: Request, call_next: Any) -> Any:
+        if request.url.path.startswith("/api/") and request.method not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("origin")
+            if origin:
+                origin_netloc = urlparse(origin).netloc.lower()
+                host_header = (request.headers.get("host") or "").lower()
+                if origin_netloc != host_header:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Cross-origin state-changing request rejected."},
+                    )
+        return await call_next(request)
 
     if STATIC_DIR.is_dir():
         application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -138,7 +228,7 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
         return {
             "detectors": list_detectors_status(s.models_path),
             "recognizers": list_recognizers_status(s),
-            "settings": s.model_dump(mode="json"),
+            "settings": s.masked_dump(),
         }
 
     @application.get("/api/packs")
@@ -152,7 +242,7 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
         for pdir in pack_dirs:
             report = validate_pack(pdir)
             try:
-                pack = load_pack(pdir)
+                pack = load_pack(pdir, load_postprocess_code=False)
                 m = pack.manifest
                 items.append(
                     {
@@ -167,7 +257,7 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
                         "granularity": m.detection.granularity.value,
                         "default_backend": m.recognition.default_backend.value,
                         "postprocess_enabled": m.postprocess.enabled,
-                        "has_postprocess_module": pack.postprocess_fn is not None,
+                        "has_postprocess_module": pack.has_postprocess_module,
                         "valid": report.valid,
                         "issue_count": len(report.issues),
                     }
@@ -187,12 +277,12 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
     @application.get("/api/packs/{pack_id}")
     def get_pack_detail(pack_id: str) -> dict[str, Any]:
         s = get_settings()
-        pdir = (s.packs_path / pack_id).resolve()
+        pdir = _resolve_pack_dir(s.packs_path, pack_id)
         if not pdir.is_dir():
             raise HTTPException(status_code=404, detail=f"Pack '{pack_id}' not found.")
         report = validate_pack(pdir)
         try:
-            pack = load_pack(pdir)
+            pack = load_pack(pdir, load_postprocess_code=False)
             return {
                 "manifest": pack.manifest.model_dump(mode="json"),
                 "validation": report.model_dump(mode="json"),
@@ -210,9 +300,12 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
     def validate_pack_endpoint(req: ValidatePackRequest) -> dict[str, Any]:
         s = get_settings()
         if req.pack_dir:
-            pdir = normalize_user_path(req.pack_dir, base_dir=s.packs_path)
+            packs_root = s.packs_path.resolve()
+            pdir = normalize_user_path(req.pack_dir, base_dir=packs_root)
+            if not pdir.is_relative_to(packs_root):
+                raise HTTPException(status_code=400, detail="pack_dir must reside inside packs_dir")
         elif req.pack_id:
-            pdir = (s.packs_path / req.pack_id).resolve()
+            pdir = _resolve_pack_dir(s.packs_path, req.pack_id)
         else:
             raise HTTPException(status_code=400, detail="Provide either pack_id or pack_dir.")
         return validate_pack(pdir).model_dump(mode="json")
@@ -254,13 +347,13 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
         demo_contour_fallback: bool = Form(True),
     ) -> dict[str, Any]:
         s = get_settings()
-        raw_bytes = await file.read()
+        raw_bytes = await _read_upload_limited(file)
         rgb = _read_upload_rgb(raw_bytes)
         h, w = rgb.shape[:2]
 
-        pdir = (s.packs_path / pack_id).resolve()
+        pdir = _resolve_pack_dir(s.packs_path, pack_id)
         if pdir.is_dir():
-            pack = load_pack(pdir)
+            pack = load_pack(pdir, load_postprocess_code=False)
             det_cfg = pack.manifest.detection.model_copy(deep=True)
             direction = pack.manifest.script.direction
         else:
@@ -322,11 +415,11 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
         regions_json: Optional[str] = Form(None),
     ) -> dict[str, Any]:
         s = get_settings()
-        pdir = (s.packs_path / pack_id).resolve()
+        pdir = _resolve_pack_dir(s.packs_path, pack_id)
         if not pdir.is_dir():
             raise HTTPException(status_code=404, detail=f"Pack '{pack_id}' not found.")
-        pack = load_pack(pdir)
-        rgb = _read_upload_rgb(await file.read())
+        pack = load_pack(pdir, load_postprocess_code=False)
+        rgb = _read_upload_rgb(await _read_upload_limited(file))
 
         regions_override: list[DetectedRegion] | None = None
         if regions_json:
@@ -356,10 +449,10 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
     @application.post("/api/synth/preview")
     def synth_preview_endpoint(req: SynthPreviewRequest) -> Response:
         s = get_settings()
-        pdir = (s.packs_path / req.pack_id).resolve()
+        pdir = _resolve_pack_dir(s.packs_path, req.pack_id)
         if not pdir.is_dir():
             raise HTTPException(status_code=404, detail=f"Pack '{req.pack_id}' not found.")
-        pack = load_pack(pdir)
+        pack = load_pack(pdir, load_postprocess_code=False)
         try:
             png_bytes = render_preview(
                 pack=pack,
@@ -375,6 +468,7 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
     @application.post("/api/train/plan")
     def train_plan_endpoint(req: TrainPlanRequest) -> dict[str, Any]:
         s = get_settings()
+        _resolve_pack_dir(s.packs_path, req.pack_id)
         root_dir = detect_project_root()
         ds_resolved = str(normalize_user_path(req.dataset_path, base_dir=root_dir))
         out_resolved = str(normalize_user_path(req.output_dir, base_dir=root_dir))
@@ -419,28 +513,50 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
                 "datasets_dir": format_display_path(s.datasets_path),
             }
         )
-        return formatted.model_dump(mode="json")
+        return formatted.masked_dump()
 
     @application.put("/api/settings")
     def update_settings_endpoint(new_settings: AppSettings) -> dict[str, Any]:
+        _validate_http_url(new_settings.llm_base_url)
+        cur = get_settings()
+        resolved_key = new_settings.llm_api_key
+        if resolved_key == "********":
+            if _same_url_origin(new_settings.llm_base_url, cur.llm_base_url):
+                resolved_key = cur.llm_api_key
+            else:
+                resolved_key = "not-needed"
+
         formatted = new_settings.model_copy(
             update={
                 "packs_dir": format_display_path(new_settings.packs_path),
                 "models_dir": format_display_path(new_settings.models_path),
                 "datasets_dir": format_display_path(new_settings.datasets_path),
+                "llm_api_key": resolved_key,
             }
         )
-        configure_runtime_caches(formatted)
+        configure_runtime_caches(formatted, overwrite=True)
         application.state.settings = formatted
         saved_to = save_settings(formatted)
-        return {"saved_to": format_display_path(saved_to), "settings": formatted.model_dump(mode="json")}
+        return {"saved_to": format_display_path(saved_to), "settings": formatted.masked_dump()}
 
     @application.post("/api/settings/test-llm")
     def test_llm_endpoint(req: Optional[TestLLMRequest] = None) -> dict[str, Any]:
         s = get_settings()
+        target_url = req.base_url if (req and req.base_url) else s.llm_base_url
+        _validate_http_url(target_url)
+
+        same_origin = req is None or not req.base_url or _same_url_origin(target_url, s.llm_base_url)
+        req_key = req.api_key if req else None
+        if req_key not in (None, "", "********"):
+            api_key = str(req_key)
+        elif same_origin:
+            api_key = s.effective_llm_api_key
+        else:
+            api_key = "not-needed"
+
         client = OpenAICompatibleClient(
-            base_url=(req.base_url if req and req.base_url else s.llm_base_url),
-            api_key=(req.api_key if req and req.api_key else s.llm_api_key),
+            base_url=target_url,
+            api_key=api_key,
             model=(req.model if req and req.model else s.llm_model),
             timeout=10.0,
         )
