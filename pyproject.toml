@@ -32,14 +32,18 @@ vlm = [
     "transformers>=4.49",
     "peft>=0.14",
     "accelerate>=1.2",
+    "bitsandbytes>=0.45; platform_system != 'Darwin'",
 ]
 train = [
     "datasets>=3.0",
     "jiwer>=3.0",
     "tensorboard>=2.17",
+    "bitsandbytes>=0.45; platform_system != 'Darwin'",
 ]
 dev = [
     "pytest>=8.0",
+    "ruff>=0.8",
+    "mypy>=1.13",
 ]
 
 [project.scripts]

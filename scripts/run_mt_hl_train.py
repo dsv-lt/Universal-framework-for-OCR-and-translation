@@ -43,6 +43,7 @@ def main() -> None:
         min_pixels=64 * 28 * 28,
         max_pixels=192 * 28 * 28,
         save_steps=50,
+        cuda_memory_fraction=0.82,
     )
 
     try:

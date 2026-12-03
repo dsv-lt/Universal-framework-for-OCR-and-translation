@@ -43,7 +43,7 @@ def _process_one(img_path_str: str) -> dict[str, Any]:
     for dt in (DetectorType.DBNET, DetectorType.CRAFT):
         det = _DETECTORS[dt.value]
         t0 = time.perf_counter()
-        regions = det.detect(rgb, DetectionConfig(detector=dt))
+        regions = det.detect(rgb, DetectionConfig(default_detector=dt))
         dt_ms = (time.perf_counter() - t0) * 1000.0
         confs = [float(r.confidence) for r in regions]
         full_frame_hits = 0

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class TrainOnnxOCRConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     pack_id: str
     dataset_path: str
     output_dir: str
@@ -19,6 +21,8 @@ class TrainOnnxOCRConfig(BaseModel):
 
 
 class TrainVLMLoRAConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     pack_id: str
     dataset_path: str
     output_dir: str
@@ -35,9 +39,12 @@ class TrainVLMLoRAConfig(BaseModel):
     min_pixels: int = 128 * 28 * 28
     max_pixels: int = 512 * 28 * 28
     save_steps: int = 100
+    cuda_memory_fraction: float | None = Field(default=None, gt=0.1, le=1.0)
 
 
 class TrainConlangLoRAConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     pack_id: str
     dataset_jsonl: str
     output_dir: str

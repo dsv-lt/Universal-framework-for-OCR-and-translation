@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 from typing import Any
 
@@ -51,8 +52,16 @@ class VLMPeftRecognizer(TextRecognizer):
             ) from exc
 
         use_cuda = self.device in ("auto", "cuda") and torch.cuda.is_available()
-        dtype = torch.bfloat16 if use_cuda else torch.float32
-        device_map = "auto" if use_cuda else "cpu"
+        use_mps = (
+            self.device in ("auto", "mps")
+            and not use_cuda
+            and hasattr(torch.backends, "mps")
+            and torch.backends.mps.is_available()
+        )
+        bf16_ok = use_cuda and torch.cuda.is_bf16_supported()
+        dtype = torch.bfloat16 if bf16_ok else (torch.float16 if (use_cuda or use_mps) else torch.float32)
+        device_map: str | None = "auto" if use_cuda else None
+        has_bnb = importlib.util.find_spec("bitsandbytes") is not None
 
         proc_src = str(adapter_path) if (adapter_path is not None and (adapter_path / "preprocessor_config.json").exists()) else base_model_id
         try:
@@ -69,22 +78,32 @@ class VLMPeftRecognizer(TextRecognizer):
             if hasattr(processor.image_processor, "max_pixels"):
                 processor.image_processor.max_pixels = max_px
 
-        load_kwargs: dict[str, Any] = {
-            "dtype": dtype,
-            "device_map": device_map,
-        }
-        if use_cuda:
+        load_kwargs: dict[str, Any] = {}
+        if device_map is not None:
+            load_kwargs["device_map"] = device_map
+        if use_cuda and has_bnb:
             load_kwargs["quantization_config"] = BitsAndBytesConfig(
                 load_in_4bit=True,
-                bnb_4bit_compute_dtype=torch.bfloat16,
+                bnb_4bit_compute_dtype=dtype,
                 bnb_4bit_quant_type="nf4",
                 bnb_4bit_use_double_quant=True,
             )
 
+        def _load_base(local_only: bool) -> Any:
+            kw = dict(load_kwargs)
+            if local_only:
+                kw["local_files_only"] = True
+            try:
+                return Qwen2_5_VLForConditionalGeneration.from_pretrained(base_model_id, dtype=dtype, **kw)
+            except TypeError:
+                return Qwen2_5_VLForConditionalGeneration.from_pretrained(base_model_id, torch_dtype=dtype, **kw)
+
         try:
-            model = Qwen2_5_VLForConditionalGeneration.from_pretrained(base_model_id, local_files_only=True, **load_kwargs)
+            model = _load_base(local_only=True)
         except OSError:
-            model = Qwen2_5_VLForConditionalGeneration.from_pretrained(base_model_id, **load_kwargs)
+            model = _load_base(local_only=False)
+        if use_mps:
+            model = model.to("mps")
         if adapter_path is not None:
             model = PeftModel.from_pretrained(model, str(adapter_path))
         model.eval()
@@ -103,6 +122,8 @@ class VLMPeftRecognizer(TextRecognizer):
                 raise ModelNotInstalledError(
                     f"VLM LoRA adapter not found at '{format_display_path(adapter_path) if adapter_path else adapter_path}' for pack '{pack.pack_id}'."
                 )
+
+        import torch
 
         model, processor = self._load_model(base_model, adapter_path)
         prompt = pack.manifest.recognition.vlm_prompt
@@ -135,7 +156,8 @@ class VLMPeftRecognizer(TextRecognizer):
                 padding=True,
                 return_tensors="pt",
             ).to(model.device)
-            generated_ids = model.generate(**inputs, max_new_tokens=512, do_sample=False)
+            with torch.inference_mode():
+                generated_ids = model.generate(**inputs, max_new_tokens=512, do_sample=False)
             trimmed = [
                 out_ids[len(in_ids) :]
                 for in_ids, out_ids in zip(inputs.input_ids, generated_ids)

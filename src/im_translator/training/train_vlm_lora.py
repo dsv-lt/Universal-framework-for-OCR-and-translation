@@ -198,21 +198,24 @@ def run_vlm_lora_training(
 
     output_dir = Path(config.output_dir)
     if not output_dir.is_absolute():
-        output_dir = (pack.root_dir / output_dir).resolve()
+        output_dir = (pack.path / output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
     use_cuda = torch.cuda.is_available()
-    if use_cuda and hasattr(torch.cuda, "set_per_process_memory_fraction"):
-        torch.cuda.set_per_process_memory_fraction(0.82)
-    dtype = torch.bfloat16 if use_cuda else torch.float32
+    if use_cuda and config.cuda_memory_fraction is not None and hasattr(torch.cuda, "set_per_process_memory_fraction"):
+        torch.cuda.set_per_process_memory_fraction(config.cuda_memory_fraction)
+
+    has_bnb = importlib.util.find_spec("bitsandbytes") is not None
+    bf16_ok = use_cuda and torch.cuda.is_bf16_supported()
+    dtype = torch.bfloat16 if bf16_ok else (torch.float16 if use_cuda else torch.float32)
     bnb_config = (
         BitsAndBytesConfig(
             load_in_4bit=True,
-            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_compute_dtype=dtype,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_use_double_quant=True,
         )
-        if (config.load_in_4bit and use_cuda)
+        if (config.load_in_4bit and use_cuda and has_bnb)
         else None
     )
 
@@ -229,29 +232,38 @@ def run_vlm_lora_training(
         if hasattr(processor.image_processor, "max_pixels"):
             processor.image_processor.max_pixels = config.max_pixels
 
+    def _load_vlm(local_only: bool) -> Any:
+        common_kwargs: dict[str, Any] = {
+            "device_map": "auto" if use_cuda else None,
+            "quantization_config": bnb_config,
+        }
+        if local_only:
+            common_kwargs["local_files_only"] = True
+        try:
+            return Qwen2_5_VLForConditionalGeneration.from_pretrained(config.base_model, dtype=dtype, **common_kwargs)
+        except TypeError:
+            return Qwen2_5_VLForConditionalGeneration.from_pretrained(config.base_model, torch_dtype=dtype, **common_kwargs)
+
     try:
-        model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            config.base_model,
-            dtype=dtype,
-            device_map="auto" if use_cuda else None,
-            quantization_config=bnb_config,
-            local_files_only=True,
-        )
+        model = _load_vlm(local_only=True)
     except OSError:
-        model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            config.base_model,
-            dtype=dtype,
-            device_map="auto" if use_cuda else None,
-            quantization_config=bnb_config,
-        )
+        model = _load_vlm(local_only=False)
     model.config.use_cache = False
 
-    for p in model.parameters():
-        p.requires_grad = False
-    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    if bnb_config is not None:
+        model = prepare_model_for_kbit_training(
+            model,
+            use_gradient_checkpointing=True,
+            gradient_checkpointing_kwargs={"use_reentrant": False},
+        )
+    else:
+        for p in model.parameters():
+            p.requires_grad = False
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.enable_input_require_grads()
+
     if hasattr(model, "visual") and hasattr(model.visual, "gradient_checkpointing_enable"):
         model.visual.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    model.enable_input_require_grads()
 
     def _require_grad_hook(_module: Any, _args: Any, output: Any) -> None:
         if isinstance(output, torch.Tensor) and output.is_floating_point():
@@ -356,7 +368,7 @@ def run_vlm_lora_training(
             batch_enc = batch_enc.to(model.device)
             labels = labels.to(model.device)
 
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
+            with torch.amp.autocast("cuda", dtype=dtype, enabled=use_cuda):
                 out = model(**batch_enc, labels=labels)
                 raw_loss = out.loss
                 loss = raw_loss / config.gradient_accumulation_steps
@@ -385,9 +397,6 @@ def run_vlm_lora_training(
                 accum_loss = 0.0
                 accum_count = 0
 
-                if use_cuda:
-                    torch.cuda.empty_cache()
-
                 now = time.time()
                 if opt_step in (1, 5) or opt_step % 10 == 0 or opt_step >= total_opt_steps:
                     dt = now - t_step
@@ -407,6 +416,8 @@ def run_vlm_lora_training(
                 if config.save_steps > 0 and opt_step % config.save_steps == 0:
                     model.save_pretrained(str(output_dir))
                     processor.save_pretrained(str(output_dir))
+                    if use_cuda:
+                        torch.cuda.empty_cache()
 
                 if opt_step >= total_opt_steps:
                     stop_training = True

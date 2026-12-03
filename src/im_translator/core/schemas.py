@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class LanguageClass(str, Enum):
@@ -76,6 +76,8 @@ class GlyphsMetaConfig(BaseModel):
 
 
 class ScriptConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     direction: WritingDirection = WritingDirection.LTR
     renderer: RendererType = RendererType.SPRITES
     glyphs_dir: str | None = "glyphs"
@@ -99,6 +101,8 @@ class ScriptConfig(BaseModel):
 
 
 class DetectionConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     default_detector: DetectorType = DetectorType.CRAFT
     granularity: DetectionGranularity = DetectionGranularity.LINE
     text_threshold: float = Field(default=0.70, ge=0.05, le=0.99)
@@ -110,6 +114,8 @@ class DetectionConfig(BaseModel):
 
 
 class RecognitionConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     default_backend: RecognizerBackend = RecognizerBackend.ONNX_OCR
     onnx_model_path: str | None = None
     vlm_base_model: str | None = "Qwen/Qwen2.5-VL-3B-Instruct"
@@ -118,11 +124,15 @@ class RecognitionConfig(BaseModel):
 
 
 class PostprocessConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     enabled: bool = False
     module_path: str | None = "postprocess.py"
 
 
 class TranslationConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     pivot_via_en: bool = True
     glossary_path: str | None = "glossary.json"
     grammar_path: str | None = "grammar.md"
@@ -215,6 +225,8 @@ class ValidationReport(BaseModel):
 
 
 class AugmentationConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     background: BackgroundStyle = BackgroundStyle.PARCHMENT
     rotation_deg: float = Field(default=8.0, ge=0.0, le=45.0)
     perspective_strength: float = Field(default=0.08, ge=0.0, le=0.35)

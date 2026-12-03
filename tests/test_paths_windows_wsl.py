@@ -5,9 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import yaml
 
 from im_translator.app.server import create_app
 from im_translator.core import paths as path_utils
+from im_translator.core.schemas import PackManifest, RendererType, ScriptConfig
 from im_translator.core.settings import AppSettings, configure_runtime_caches
 
 
@@ -44,9 +46,18 @@ def test_app_settings_accepts_windows_paths_on_wsl(monkeypatch, tmp_path: Path) 
 
 def test_api_settings_and_pack_ordering(monkeypatch, tmp_path: Path) -> None:
     packs = tmp_path / "packs"
-    (packs / "_demo").mkdir(parents=True)
-    (packs / "mt_hl").mkdir(parents=True)
-    (packs / "alpha").mkdir(parents=True)
+    for pid in ("_demo", "mt_hl", "alpha"):
+        pdir = packs / pid
+        pdir.mkdir(parents=True)
+        manifest = PackManifest(
+            id=pid,
+            name=f"Pack {pid}",
+            script=ScriptConfig(renderer=RendererType.FONT, font_path="font.ttf"),
+        )
+        (pdir / "manifest.yaml").write_text(
+            yaml.safe_dump(manifest.model_dump(mode="json"), sort_keys=False),
+            encoding="utf-8",
+        )
 
     monkeypatch.setenv("IM_TRANSLATOR_CONFIG", str(tmp_path / "config.yaml"))
     monkeypatch.setattr(path_utils, "is_wsl", lambda: True)
@@ -59,6 +70,11 @@ def test_api_settings_and_pack_ordering(monkeypatch, tmp_path: Path) -> None:
         )
     )
     client = TestClient(app)
+
+    packs_resp = client.get("/api/packs")
+    assert packs_resp.status_code == 200
+    ids = [p["id"] for p in packs_resp.json()["packs"]]
+    assert ids == ["alpha", "mt_hl", "_demo"]
 
     res = client.put(
         "/api/settings",
@@ -77,9 +93,3 @@ def test_api_settings_and_pack_ordering(monkeypatch, tmp_path: Path) -> None:
     body = res.json()
     assert body["settings"]["packs_dir"] == r"D:\ai\im_Translator\packs"
     assert body["settings"]["models_dir"] == r"D:\ai\im_Translator\models"
-
-    packs_resp = client.get("/api/packs")
-    assert packs_resp.status_code == 200
-    ids = [p["id"] for p in packs_resp.json()["packs"]]
-    if "mt_hl" in ids and "_example_demo" in ids:
-        assert ids.index("mt_hl") < ids.index("_example_demo")

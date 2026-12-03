@@ -72,7 +72,7 @@ def main() -> None:
     frames = _pick_15_frames()
     print(f"Selected {len(frames)} representative MT_im_HL1 frames.", flush=True)
 
-    det_cfg = DetectionConfig(detector=DetectorType.DBNET, granularity=DetectionGranularity.LINE)
+    det_cfg = DetectionConfig(default_detector=DetectorType.DBNET, granularity=DetectionGranularity.LINE)
     outputs: list[dict[str, Any]] = []
     t_total = time.perf_counter()
 
