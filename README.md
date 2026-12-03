@@ -2,7 +2,9 @@
 
 **im_Translator** — универсальный модульный open-source фреймворк для распознавания (OCR / VLM) и перевода вымышленных, зашифрованных и редких письменностей с использованием **Языковых пакетов (Language Packs)**.
 
-> Статус: **Phase 1 (Core, Templates, CLI, Web UI, Synthesis & Detectors Architecture)** — без предустановленных тяжёлых весов. Работает из коробки на лёгких зависимостях, а ONNX / VLM / Train-бэкенды подключаются по мере необходимости.
+> Статус: **v0.2.0 (Security Hardened, ModelManager Caching, ONNX/Conlang Trainers, Full CI)** — работает из коробки на лёгких зависимостях (включая демо-пакет `_example_demo`), а ONNX / VLM / Train-бэкенды подключаются по мере необходимости.
+
+> История изменений и правила разработки: [CHANGELOG.md](CHANGELOG.md) (полный журнал текущих и последующих изменений) · [CONTRIBUTING.md](CONTRIBUTING.md) (правила коммитов и ведения истории в Git).
 
 ---
 

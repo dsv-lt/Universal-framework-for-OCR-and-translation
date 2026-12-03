@@ -1,0 +1,22 @@
+changelog:
+  categories:
+    - title: "Безопасность (Security)"
+      labels:
+        - security
+    - title: "Новые возможности (Features)"
+      labels:
+        - enhancement
+        - feat
+    - title: "Исправления и производительность (Fixes & Perf)"
+      labels:
+        - bug
+        - fix
+        - perf
+    - title: "Документация и тесты (Docs & Tests)"
+      labels:
+        - documentation
+        - docs
+        - test
+    - title: "Прочие изменения"
+      labels:
+        - "*"
