@@ -292,3 +292,74 @@ def train_vlm_cmd(
     if "validation" in summary and isinstance(summary["validation"], dict):
         summary["validation"] = {k: v for k, v in summary["validation"].items() if k != "samples"}
     console.print_json(json.dumps(summary, ensure_ascii=False))
+
+
+@app.command("train-onnx")
+def train_onnx_cmd(
+    pack: str = typer.Option(..., "--pack", "--lang", help="Language Pack ID."),
+    dataset: str = typer.Option(..., "--dataset", help="Training JSONL or directory."),
+    val_dataset: Optional[str] = typer.Option(None, "--val-dataset", help="Optional held-out validation JSONL."),
+    output_dir: Optional[str] = typer.Option(None, "--output-dir", help="Checkpoint / ONNX output directory."),
+    epochs: int = typer.Option(30, "--epochs", help="Training epochs."),
+    batch_size: int = typer.Option(32, "--batch-size", help="Batch size."),
+    lr: float = typer.Option(1e-3, "--lr", help="AdamW learning rate."),
+    no_export_onnx: bool = typer.Option(False, "--no-export-onnx", help="Save .pt checkpoint only without ONNX export."),
+    packs_dir: Optional[str] = typer.Option(None, "--packs-dir", help="Packs directory."),
+) -> None:
+    """Train a lightweight TinyCRNN CTC model and export `<pack_id>.onnx`."""
+    from im_translator.training.schemas import TrainOnnxOCRConfig
+    from im_translator.training.train_onnx_ocr import run_onnx_ocr_training
+
+    settings = load_settings()
+    pdir = normalize_user_path(packs_dir) if packs_dir else settings.packs_path
+    out_path = normalize_user_path(output_dir) if output_dir else (pdir / pack / "models" / "onnx_ocr")
+    cfg = TrainOnnxOCRConfig(
+        pack_id=pack,
+        dataset_path=str(normalize_user_path(dataset)),
+        output_dir=str(out_path),
+        epochs=epochs,
+        batch_size=batch_size,
+        learning_rate=lr,
+        export_onnx=not no_export_onnx,
+    )
+    val_path = normalize_user_path(val_dataset) if val_dataset else None
+    summary = run_onnx_ocr_training(cfg, packs_dir=pdir, val_dataset_path=val_path)
+    console.print_json(json.dumps(summary, ensure_ascii=False))
+
+
+@app.command("train-conlang")
+def train_conlang_cmd(
+    pack: str = typer.Option(..., "--pack", "--lang", help="Language Pack ID."),
+    dataset: str = typer.Option(..., "--dataset", help="Parallel conlang_lora.jsonl dataset."),
+    output_dir: Optional[str] = typer.Option(None, "--output-dir", help="LoRA adapter output directory."),
+    base_model: str = typer.Option("Qwen/Qwen2.5-7B-Instruct", "--base-model", help="Base causal LLM ID."),
+    epochs: int = typer.Option(3, "--epochs", help="Training epochs."),
+    batch_size: int = typer.Option(4, "--batch-size", help="Micro-batch size."),
+    grad_accum: int = typer.Option(4, "--grad-accum", help="Gradient accumulation steps."),
+    lr: float = typer.Option(1.5e-4, "--lr", help="AdamW learning rate."),
+    lora_r: int = typer.Option(16, "--lora-r", help="LoRA rank."),
+    lora_alpha: int = typer.Option(32, "--lora-alpha", help="LoRA alpha."),
+    packs_dir: Optional[str] = typer.Option(None, "--packs-dir", help="Packs directory."),
+) -> None:
+    """Fine-tune a Conlang Text LoRA (`[Source] -> EN`) from parallel JSONL."""
+    from im_translator.training.schemas import TrainConlangLoRAConfig
+    from im_translator.training.train_conlang_lora import run_conlang_lora_training
+
+    settings = load_settings()
+    configure_runtime_caches(settings)
+    pdir = normalize_user_path(packs_dir) if packs_dir else settings.packs_path
+    out_path = normalize_user_path(output_dir) if output_dir else (pdir / pack / "models" / "conlang_lora")
+    cfg = TrainConlangLoRAConfig(
+        pack_id=pack,
+        dataset_jsonl=str(normalize_user_path(dataset)),
+        output_dir=str(out_path),
+        base_model=base_model,
+        epochs=epochs,
+        batch_size=batch_size,
+        gradient_accumulation_steps=grad_accum,
+        learning_rate=lr,
+        lora_r=lora_r,
+        lora_alpha=lora_alpha,
+    )
+    summary = run_conlang_lora_training(cfg, packs_dir=pdir)
+    console.print_json(json.dumps(summary, ensure_ascii=False))

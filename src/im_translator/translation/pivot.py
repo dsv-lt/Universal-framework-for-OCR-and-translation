@@ -56,10 +56,11 @@ class PivotTranslator:
         rag = GlossaryRAG.from_pack(pack)
         norm_target = target_lang.strip().lower()
         is_en = norm_target in ("en", "eng", "english")
+        step1_model = pack.manifest.translation.conlang_lora_path or None
 
         if pack.manifest.translation.pivot_via_en or is_en:
             en_messages, hits = rag.build_to_en_messages(cleaned, decoder_notes=decoder_notes)
-            en_text = self.client.chat_completion(en_messages)
+            en_text = self.client.chat_completion(en_messages, model=step1_model)
         else:
             # Direct translation path when pivot_via_en is explicitly disabled
             lang_label = _LANG_NAMES.get(norm_target, target_lang)
@@ -68,7 +69,7 @@ class PivotTranslator:
                 target_language=lang_label,
                 decoder_notes=decoder_notes,
             )
-            direct_text = self.client.chat_completion(direct_messages)
+            direct_text = self.client.chat_completion(direct_messages, model=step1_model)
             return TranslationOutput(
                 en_text="",
                 target_text=direct_text,

@@ -25,6 +25,7 @@ dependencies = [
 
 [project.optional-dependencies]
 onnx = [
+    "onnx>=1.16",
     "onnxruntime>=1.19",
 ]
 vlm = [
@@ -35,6 +36,7 @@ vlm = [
     "bitsandbytes>=0.45; platform_system != 'Darwin'",
 ]
 train = [
+    "onnx>=1.16",
     "datasets>=3.0",
     "jiwer>=3.0",
     "tensorboard>=2.17",

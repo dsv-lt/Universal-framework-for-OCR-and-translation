@@ -102,6 +102,7 @@
 
 Команда `validate-pack` (и кнопка **Validate Pack** в Web UI) автоматически проверяет:
 - синтаксис и схему `manifest.yaml`;
+- принадлежность всех относительных путей внутри пакета (`Path Traversal` запрещён);
 - существование всех файлов спрайтов из `glyphs_meta.yaml` и наличие альфа-канала / валидных размеров (или загрузку `font.ttf`);
-- синтаксис `postprocess.py` и наличие функции `transform`;
+- синтаксис `postprocess.py` и сигнатуру функции `transform` через безопасный AST-разбор (без выполнения Python-кода; для запуска модуля стороннего пакета в пайплайне добавьте его ID в `trusted_pack_ids` в `config.yaml` или включите `allow_unsafe_postprocess: true`);
 - валидность JSON-структуры `glossary.json` и читаемость `grammar.md`.

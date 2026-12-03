@@ -83,6 +83,11 @@ im-translator init-pack my_lang --name "My Language" --class conlang --renderer 
 # Сгенерировать превью синтетики
 im-translator synth-preview _example_demo "hello world" -o preview.png
 
+# Обучить лёгкую ONNX CTC модель (TinyCRNN) или QLoRA-модели
+im-translator train-onnx --pack _example_demo --dataset datasets/_example_demo/labels.jsonl
+# im-translator train-vlm --pack mt_hl --dataset datasets/mt_hl/train.jsonl
+# im-translator train-conlang --pack my_lang --dataset packs/my_lang/conlang_lora.jsonl
+
 # Запустить локальный Web UI + REST API (http://127.0.0.1:8000)
 im-translator serve --host 127.0.0.1 --port 8000
 # Или из Windows: run_web_ui.bat

@@ -96,11 +96,11 @@
 Чтобы проект без боли запускался у других пользователей GitHub:
 1. **Ленивый импорт тяжёлых ML-библиотек:** ядро, CLI, Web UI, валидатор пакетов, генератор синтетики и RAG работают только на лёгких зависимостях (`pydantic`, `opencv-python-headless`, `pillow`, `fastapi`, `httpx`).
 2. **Три равноправных OCR-бэкенда:**
-   - `onnx_ocr`: модели по 30–150 МБ на язык, работают через `onnxruntime` на CPU, CUDA, DirectML и CoreML/MPS без установки PyTorch.
-   - `vlm_peft`: одна базовая VLM (например, `Qwen2.5-VL-3B-Instruct`) + лёгкие LoRA-адаптеры (~50–200 МБ на язык). Удобно, если обучены vision-слои (`finetune_vision_layers=True`).
+   - `onnx_ocr`: модели по 30–150 МБ на язык (`onnx_decoder: "ctc" | "autoregressive"`), работают через `onnxruntime` на CPU, CUDA, DirectML и CoreML/MPS без установки PyTorch. Обучаются командой `im-translator train-onnx`.
+   - `vlm_peft`: одна базовая VLM (например, `Qwen2.5-VL-3B-Instruct`) + лёгкие LoRA-адаптеры (~50–200 МБ на язык) с горячим переключением поверх одной базовой модели в памяти (`ModelManager`). Удобно, если обучены vision-слои (`finetune_vision_layers=True`).
    - `vlm_llamacpp`: вызов внешнего `llama-server` с мультимодальной моделью.
      > **Важно про `llama.cpp`:** текущий `llama.cpp` не умеет динамически подгружать *vision-LoRA* на лету отдельно от `mmproj`. Поэтому при использовании дообученных vision-слоёв в `llama.cpp` LoRA нужно предварительно смерджить и экспортировать в GGUF (`model.gguf` + `mmproj.gguf`), либо использовать `vlm_peft` / `onnx_ocr` для сменных адаптеров.
-3. **Хранение в WSL2 + Windows:** в WSL2 Python virtualenv рекомендуется держать на Linux ext4 (`~/.venvs/im_translator`), а тяжёлые модели, датасеты и проект — на отдельном диске (например, `/mnt/d/ai/im_Translator`).
+3. **Хранение в WSL2 + Windows и безопасность пакетов:** в WSL2 Python virtualenv рекомендуется держать на Linux ext4 (`~/.venvs/im_translator`), а тяжёлые модели, датасеты и проект — на отдельном диске (например, `/mnt/d/ai/im_Translator`). Валидация пакетов (`validate-pack`) проверяет `postprocess.py` только статически через AST без выполнения кода, а в рантайме `postprocess.py` запускается только для пакетов из `trusted_pack_ids` (либо при `allow_unsafe_postprocess: true`).
 
 ---
 
