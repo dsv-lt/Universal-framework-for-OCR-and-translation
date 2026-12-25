@@ -25,7 +25,7 @@
    │
    ├─► (Опционально) Стадия 2.5. Промежуточный слой (postprocess.py)
    │   • Выполняется, только если postprocess.enabled: true и включён в UI/CLI
-   │   • Контракт: transform(raw_text: str, context: dict) -> dict
+   │   • Контракт: transform(raw_text: str, context: dict | None = None) -> dict
    │   • Примеры: шифр Атбаш ([HL] ↔ Basq), декодер чисел, нормализация диакритики
    │
 [Текст для перевода (Source или Intermediate)]
@@ -85,9 +85,10 @@
 - **`DBNet++`**: бинаризует карту вероятности текстовых областей (`prob_map`) и расширяет контуры методом `unclip`. Работает очень быстро и хорошо выделяет плотные блоки и строки.
 
 **Постобработка геометрии (`detection/dewarp.py`):**
-- Фрагменты одной строки (например, разорванные перекрытием руки) объединяются по вертикальному перекрытию и углу наклона (`group_and_sort_regions`).
+- Входной массив нормализуется (`_ensure_rgb_uint8` в `CRAFTDetector` / `DBNetDetector`); в `detect_contours_fallback` поддерживаются 1/3/4-канальные входы и автоматическая инверсия тёмного фона (`median(blur) < 110.0`) для светлого текста на тёмных поверхностях.
+- Фрагменты одной строки (например, разорванные перекрытием руки) объединяются по вертикальному перекрытию и углу наклона с сохранением статуса `enabled` и усреднённым центром линии/колонки (`group_and_sort_regions`).
 - Все регионы сортируются в естественном порядке чтения (`ltr` / `rtl` / `ttb`).
-- Каждый полигон выпрямляется матрицей перспективы (`warpPerspective`) перед подачей в OCR.
+- Каждый полигон проверяется на конечность координат (`DetectedRegion.polygon` и `order_polygon_points`) и выпрямляется матрицей перспективы (`warpPerspective`) с ограничением выходного размера (`max_dim <= 4096`, `padding <= 128`). В HTTP API `POST /api/pipeline/run` действует лимит `MAX_REGIONS = 500`.
 
 ---
 
@@ -97,10 +98,15 @@
 1. **Ленивый импорт тяжёлых ML-библиотек:** ядро, CLI, Web UI, валидатор пакетов, генератор синтетики и RAG работают только на лёгких зависимостях (`pydantic`, `opencv-python-headless`, `pillow`, `fastapi`, `httpx`).
 2. **Три равноправных OCR-бэкенда:**
    - `onnx_ocr`: модели по 30–150 МБ на язык (`onnx_decoder: "ctc" | "autoregressive"`), работают через `onnxruntime` на CPU, CUDA, DirectML и CoreML/MPS без установки PyTorch. Обучаются командой `im-translator train-onnx`.
-   - `vlm_peft`: одна базовая VLM (например, `Qwen2.5-VL-3B-Instruct`) + лёгкие LoRA-адаптеры (~50–200 МБ на язык) с горячим переключением поверх одной базовой модели в памяти (`ModelManager`). Удобно, если обучены vision-слои (`finetune_vision_layers=True`).
-   - `vlm_llamacpp`: вызов внешнего `llama-server` с мультимодальной моделью.
+   - `vlm_peft`: одна базовая VLM (например, `Qwen2.5-VL-3B-Instruct`) + лёгкие LoRA-адаптеры (~50–200 МБ на язык) с горячим переключением поверх одной базовой модели в памяти (`ModelManager` с 6-кортежным ключом кэша, включающим `effective_llm_api_key`, и резервным поиском по legacy 5-кортежу). Удобно, если обучены vision-слои (`finetune_vision_layers=True`).
+   - `vlm_llamacpp`: вызов внешнего `llama-server` с мультимодальной моделью (без удержания `inference_lock` на время сетевого запроса).
      > **Важно про `llama.cpp`:** текущий `llama.cpp` не умеет динамически подгружать *vision-LoRA* на лету отдельно от `mmproj`. Поэтому при использовании дообученных vision-слоёв в `llama.cpp` LoRA нужно предварительно смерджить и экспортировать в GGUF (`model.gguf` + `mmproj.gguf`), либо использовать `vlm_peft` / `onnx_ocr` для сменных адаптеров.
-3. **Хранение в WSL2 + Windows и безопасность пакетов:** в WSL2 Python virtualenv рекомендуется держать на Linux ext4 (`~/.venvs/im_translator`), а тяжёлые модели, датасеты и проект — на отдельном диске (например, `/mnt/d/ai/im_Translator`). Валидация пакетов (`validate-pack`) проверяет `postprocess.py` только статически через AST без выполнения кода, а в рантайме `postprocess.py` запускается только для пакетов из `trusted_pack_ids` (либо при `allow_unsafe_postprocess: true`).
+3. **Хранение в WSL2 + Windows, строгие схемы и безопасность:**
+   - В WSL2 Python virtualenv рекомендуется держать на Linux ext4 (`~/.venvs/im_translator`), а тяжёлые модели, датасеты и проект — на отдельном диске (например, `/mnt/d/ai/im_Translator`).
+   - Схемы `PackManifest`, `GlyphsMetaConfig`, `GlyphMetaEntry`, `GlossaryEntry` и вложенные конфигурации используют `ConfigDict(extra="forbid")`: неизвестные и опечаточные поля отклоняются при валидации.
+   - Валидация пакетов (`validate-pack`) проверяет `postprocess.py` только статически через AST без выполнения кода, включая полную проверку сигнатуры `transform(raw_text, context=None)` (не менее 2 позиционных аргументов или `*args`, не более 2 обязательных позиционных и отсутствие обязательных keyword-only аргументов). В рантайме `postprocess.py` загружается лениво под `RLock` с регистрацией в `sys.modules` (поддержка `@dataclass` с `from __future__ import annotations`) и запускается только для пакетов из `trusted_pack_ids` (либо при `allow_unsafe_postprocess: true`).
+   - Все HTTP/HTTPS URL для LLM/VLM-серверов проверяются через `validate_llm_http_url()` (блокируются IPv6-mapped IPv4, `fd00:ec2::254`, `100.100.100.200`, `169.254.169.254`, `metadata.google.internal`, `metadata.azure.internal`, `instance-data`, FQDN с завершающей точкой, unspecified/multicast-адреса, встроенные учётные данные и CRLF). В промптах перевода встроенные теги `<source_text>` / `</source_text>` экранируются через `sanitize_source_tag_content()`.
+   - Изменяющие запросы `/api/*` защищены проверкой `Sec-Fetch-Site`, `Origin` (включая отказ для `Origin: null`) и фолбэком на `Referer`.
 
 ---
 
@@ -112,7 +118,7 @@ packs/<pack_id>/
 ├── glyphs/               # Если script.renderer == "sprites": PNG-спрайты (RGBA)
 ├── glyphs_meta.yaml      # Выравнивание и варианты спрайтов
 ├── font.ttf              # Если script.renderer == "font": векторный шрифт
-├── postprocess.py        # Опционально: промежуточный слой transform(raw_text, context)
+├── postprocess.py        # Опционально: промежуточный слой transform(raw_text, context=None)
 ├── glossary.json         # Опционально: словарь терминов/имён для RAG
 ├── grammar.md            # Опционально: грамматика и few-shot примеры для системного промпта
 └── models/               # Опционально (в .gitignore): обученные локальные веса/адаптеры

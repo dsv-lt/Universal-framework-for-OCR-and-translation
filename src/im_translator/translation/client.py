@@ -6,6 +6,8 @@ from typing import Any
 
 import httpx
 
+from im_translator.core import paths as _paths
+
 
 class OpenAICompatibleClient:
     """Thin httpx client for OpenAI-compatible `/v1/chat/completions` and `/v1/models`."""
@@ -43,15 +45,18 @@ class OpenAICompatibleClient:
 
     def health_check(self) -> dict[str, Any]:
         """Query `/v1/models` to verify connectivity and inspect available model IDs."""
-        url = self._url("/models")
+        url = self.base_url
         try:
+            if hasattr(_paths, "validate_llm_http_url"):
+                _paths.validate_llm_http_url(self.base_url)
+            url = self._url("/models")
             with self._client() as client:
                 resp = client.get(url, headers=self._headers())
                 resp.raise_for_status()
                 payload = resp.json()
             models = [m.get("id", "") for m in payload.get("data", []) if isinstance(m, dict)]
             return {"ok": True, "url": url, "models": models}
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return {"ok": False, "url": url, "models": [], "error": str(exc)}
 
     def chat_completion(
@@ -62,6 +67,8 @@ class OpenAICompatibleClient:
         model: str | None = None,
     ) -> str:
         """Send a chat completion request and return assistant text content."""
+        if hasattr(_paths, "validate_llm_http_url"):
+            _paths.validate_llm_http_url(self.base_url)
         payload = {
             "model": model or self.model,
             "temperature": temperature,
@@ -73,6 +80,15 @@ class OpenAICompatibleClient:
             resp.raise_for_status()
             data = resp.json()
         choices = data.get("choices") or []
-        if not choices:
+        if not choices or not isinstance(choices[0], dict):
             raise ValueError(f"LLM endpoint returned empty choices: {data}")
-        return str(choices[0]["message"]["content"]).strip()
+        content = (choices[0].get("message") or {}).get("content") if isinstance(choices[0].get("message"), (dict, type(None))) else None
+        if content is None:
+            return ""
+        if isinstance(content, list):
+            return "".join(
+                "" if p.get("text") is None else str(p.get("text", ""))
+                for p in content
+                if isinstance(p, dict)
+            ).strip()
+        return str(content).strip()

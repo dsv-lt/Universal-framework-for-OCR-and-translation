@@ -19,6 +19,30 @@ from im_translator.detection.base import ModelNotInstalledError, TextDetector
 from im_translator.detection.dewarp import order_polygon_points
 
 
+def _ensure_rgb_uint8(image: np.ndarray) -> np.ndarray:
+    """Validate and normalize an input image array to contiguous (H, W, 3) uint8 RGB."""
+    if (
+        not isinstance(image, np.ndarray)
+        or image.ndim not in (2, 3)
+        or image.shape[0] <= 0
+        or image.shape[1] <= 0
+    ):
+        raise ValueError("Input image is empty or has invalid dimensions.")
+
+    if image.ndim == 2:
+        rgb = np.stack((image, image, image), axis=-1)
+    elif image.shape[2] == 1:
+        rgb = np.repeat(image, 3, axis=2)
+    elif image.shape[2] == 3:
+        rgb = image
+    elif image.shape[2] == 4:
+        rgb = image[:, :, :3]
+    else:
+        raise ValueError(f"Input image must have 1, 3, or 4 channels, got {image.shape[2]}.")
+
+    return np.ascontiguousarray(rgb, dtype=np.uint8)
+
+
 class CRAFTDetector(TextDetector):
     """Single-pass CRAFT text detector using ONNX Runtime."""
 
@@ -50,6 +74,7 @@ class CRAFTDetector(TextDetector):
     @staticmethod
     def preprocess(image: np.ndarray, max_side: int = 1280) -> tuple[np.ndarray, float, float]:
         """Resize image to multiple of 32 and apply ImageNet normalization (NCHW float32)."""
+        image = _ensure_rgb_uint8(image)
         h, w = image.shape[:2]
         scale = min(max_side / max(h, w), 1.0)
         target_h = max(32, int(math.ceil((h * scale) / 32.0) * 32))
@@ -137,19 +162,26 @@ class CRAFTDetector(TextDetector):
         return regions
 
     def detect(self, image: np.ndarray, config: DetectionConfig) -> list[DetectedRegion]:
+        image = _ensure_rgb_uint8(image)
         session = self._ensure_session()
         tensor, ratio_x, ratio_y = self.preprocess(image)
         input_name = session.get_inputs()[0].name
         outputs = session.run(None, {input_name: tensor})
 
         score_map = np.asarray(outputs[0])
-        # Support typical CRAFT ONNX shapes: (1, H/2, W/2, 2) or (1, 2, H/2, W/2)
+        # Support typical CRAFT ONNX shapes: (1, H/2, W/2, 2), (1, 2, H/2, W/2), (H/2, W/2, 2), or (2, H/2, W/2)
         if score_map.ndim == 4 and score_map.shape[-1] == 2:
             region_score = score_map[0, :, :, 0]
             affinity_score = score_map[0, :, :, 1]
         elif score_map.ndim == 4 and score_map.shape[1] == 2:
             region_score = score_map[0, 0, :, :]
             affinity_score = score_map[0, 1, :, :]
+        elif score_map.ndim == 3 and score_map.shape[-1] == 2:
+            region_score = score_map[:, :, 0]
+            affinity_score = score_map[:, :, 1]
+        elif score_map.ndim == 3 and score_map.shape[0] == 2:
+            region_score = score_map[0, :, :]
+            affinity_score = score_map[1, :, :]
         else:
             raise ValueError(f"Unexpected CRAFT ONNX output shape: {score_map.shape}")
 

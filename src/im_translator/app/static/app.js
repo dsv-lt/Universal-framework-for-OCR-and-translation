@@ -59,12 +59,14 @@ async function refreshHealth() {
 
 async function refreshCapabilities() {
   const res = await fetch("/api/capabilities");
+  if (!res.ok) return;
   const data = await res.json();
   $("capabilities-box").textContent = JSON.stringify(data, null, 2);
 }
 
 async function refreshPacks() {
   const res = await fetch("/api/packs");
+  if (!res.ok) return;
   const data = await res.json();
   state.packs = data.packs || [];
 
@@ -149,6 +151,7 @@ $("rec-pack").addEventListener("change", syncPackControls);
 
 async function inspectPack(packId) {
   const res = await fetch(`/api/packs/${encodeURIComponent(packId)}`);
+  if (!res.ok) return;
   const data = await res.json();
   const container = $("pack-validation-details");
   const val = data.validation;
@@ -482,12 +485,17 @@ $("btn-train-plan").addEventListener("click", async () => {
     body: JSON.stringify(payload),
   });
   const data = await res.json();
+  if (!res.ok) {
+    $("train-plan-out").textContent = `Error (${res.status}): ${data.detail || "Failed to generate training plan"}`;
+    return;
+  }
   $("train-plan-out").textContent = JSON.stringify(data, null, 2);
 });
 
 // Settings
 async function loadSettingsUI() {
   const res = await fetch("/api/settings");
+  if (!res.ok) return;
   const s = await res.json();
   $("set-packs-dir").value = s.packs_dir;
   $("set-models-dir").value = s.models_dir;
@@ -517,6 +525,10 @@ $("settings-form").addEventListener("submit", async (e) => {
     body: JSON.stringify(payload),
   });
   const data = await res.json();
+  if (!res.ok) {
+    showBanner($("settings-status"), data.detail || "Failed to save settings", "error");
+    return;
+  }
   showBanner($("settings-status"), `Сохранено в ${data.saved_to}`, "ok");
   refreshPacks();
   refreshCapabilities();

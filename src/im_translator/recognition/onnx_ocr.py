@@ -20,8 +20,28 @@ from im_translator.recognition.base import TextRecognizer
 
 
 def crop_to_png_base64(crop: np.ndarray) -> str:
-    """Encode a uint8 RGB numpy crop as base64 PNG string."""
-    img = Image.fromarray(crop.astype(np.uint8))
+    """Encode a uint8 numpy crop (2D grayscale or 1/3/4-channel) as base64 PNG string."""
+    if (
+        not isinstance(crop, np.ndarray)
+        or crop.size == 0
+        or crop.ndim not in (2, 3)
+        or crop.shape[0] == 0
+        or crop.shape[1] == 0
+    ):
+        raise ValueError("Cannot encode empty crop to PNG.")
+
+    arr = np.ascontiguousarray(crop, dtype=np.uint8)
+    if arr.ndim == 2:
+        img = Image.fromarray(arr).convert("RGB")
+    elif arr.shape[2] == 1:
+        img = Image.fromarray(arr[:, :, 0]).convert("RGB")
+    elif arr.shape[2] == 3:
+        img = Image.fromarray(arr)
+    elif arr.shape[2] == 4:
+        img = Image.fromarray(arr).convert("RGB")
+    else:
+        raise ValueError(f"Unsupported crop channel count: {arr.shape[2]}")
+
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("ascii")
@@ -77,35 +97,76 @@ class OnnxOCRRecognizer(TextRecognizer):
         self._sessions[key] = session
         return session
 
-    def preprocess_crop(self, crop: np.ndarray, channels: int = 3, dynamic_width: bool = False) -> np.ndarray:
+    def preprocess_crop(
+        self,
+        crop: np.ndarray,
+        channels: int = 3,
+        dynamic_width: bool = False,
+        target_height: int | None = None,
+        target_max_width: int | None = None,
+    ) -> np.ndarray:
         """Aspect-ratio-preserving resize to target height and pad to target/dynamic width."""
-        h, w = crop.shape[:2]
-        scale = self.img_height / max(float(h), 1.0)
+        if (
+            not isinstance(crop, np.ndarray)
+            or crop.size == 0
+            or crop.ndim not in (2, 3)
+            or crop.shape[0] == 0
+            or crop.shape[1] == 0
+        ):
+            raise ValueError("Cannot preprocess empty crop.")
+
+        eff_h = target_height if (target_height is not None and target_height > 0) else self.img_height
+        eff_max_w = target_max_width if (target_max_width is not None and target_max_width > 0) else self.max_width
+
+        arr = np.ascontiguousarray(crop, dtype=np.uint8)
+        if channels == 1:
+            if arr.ndim == 2:
+                norm_crop = arr
+            elif arr.shape[2] == 1:
+                norm_crop = arr[:, :, 0]
+            elif arr.shape[2] in (3, 4):
+                norm_crop = cv2.cvtColor(arr[:, :, :3], cv2.COLOR_RGB2GRAY)
+            else:
+                raise ValueError(f"Unsupported crop channel count: {arr.shape[2]}")
+        elif channels == 3:
+            if arr.ndim == 2:
+                norm_crop = np.stack((arr, arr, arr), axis=-1)
+            elif arr.shape[2] == 1:
+                norm_crop = np.repeat(arr, 3, axis=2)
+            elif arr.shape[2] == 3:
+                norm_crop = arr
+            elif arr.shape[2] == 4:
+                norm_crop = arr[:, :, :3]
+            else:
+                raise ValueError(f"Unsupported crop channel count: {arr.shape[2]}")
+        else:
+            raise ValueError(f"Unsupported target channels: {channels}; expected 1 or 3.")
+
+        h, w = norm_crop.shape[:2]
+        scale = eff_h / max(float(h), 1.0)
         scaled_w = max(1, int(round(w * scale)))
 
         if dynamic_width:
-            canvas_w = max(self.max_width, min(2048, scaled_w))
+            canvas_w = max(eff_max_w, min(2048, scaled_w))
             new_w = min(canvas_w, scaled_w)
-            new_h = self.img_height
+            new_h = eff_h
         else:
-            canvas_w = self.max_width
-            if scaled_w <= self.max_width:
+            canvas_w = eff_max_w
+            if scaled_w <= eff_max_w:
                 new_w = scaled_w
-                new_h = self.img_height
+                new_h = eff_h
             else:
                 # Preserve aspect ratio within fixed width instead of crushing horizontally
-                fit_scale = self.max_width / max(float(w), 1.0)
-                new_w = self.max_width
-                new_h = max(1, min(self.img_height, int(round(h * fit_scale))))
+                fit_scale = eff_max_w / max(float(w), 1.0)
+                new_w = eff_max_w
+                new_h = max(1, min(eff_h, int(round(h * fit_scale))))
 
-        resized = cv2.resize(crop, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
-        if channels == 1 and resized.ndim == 3:
-            resized = cv2.cvtColor(resized, cv2.COLOR_RGB2GRAY)[:, :, None]
-
-        canvas = np.zeros((self.img_height, canvas_w, channels), dtype=np.float32)
+        resized = cv2.resize(norm_crop, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
         if resized.ndim == 2:
             resized = resized[:, :, None]
-        y_off = (self.img_height - new_h) // 2
+
+        canvas = np.zeros((eff_h, canvas_w, channels), dtype=np.float32)
+        y_off = (eff_h - new_h) // 2
         canvas[y_off : y_off + new_h, :new_w, :] = (resized.astype(np.float32) / 255.0 - 0.5) / 0.5
         tensor = np.transpose(canvas, (2, 0, 1))[None, ...]
         return tensor.astype(np.float32)
@@ -134,7 +195,7 @@ class OnnxOCRRecognizer(TextRecognizer):
         prev = blank_idx
         for idx, prob in zip(best_indices.tolist(), best_probs.tolist()):
             if idx != blank_idx and idx != prev:
-                char_pos = idx - 1 if blank_idx == 0 else idx
+                char_pos = idx - 1 if idx > blank_idx else idx
                 if 0 <= char_pos < len(charset):
                     chars.append(charset[char_pos])
                     confidences.append(float(prob))
@@ -153,7 +214,7 @@ class OnnxOCRRecognizer(TextRecognizer):
         for idx, prob in zip(best_indices.tolist(), best_probs.tolist()):
             if idx == eos_idx:
                 break
-            char_pos = idx - 1 if eos_idx == 0 else idx
+            char_pos = idx - 1 if idx > eos_idx else idx
             if 0 <= char_pos < len(charset):
                 chars.append(charset[char_pos])
                 confidences.append(float(prob))
@@ -169,13 +230,21 @@ class OnnxOCRRecognizer(TextRecognizer):
         input_meta = session.get_inputs()[0]
         input_name = input_meta.name
         shape = input_meta.shape
-        channels = shape[1] if len(shape) == 4 and isinstance(shape[1], int) else 3
-        dynamic_width = len(shape) == 4 and not isinstance(shape[3], int)
+        channels = shape[1] if len(shape) == 4 and isinstance(shape[1], int) and shape[1] in (1, 3) else 3
+        target_h = shape[2] if len(shape) == 4 and isinstance(shape[2], int) and shape[2] > 0 else self.img_height
+        dynamic_width = len(shape) == 4 and (not isinstance(shape[3], int) or shape[3] <= 0)
+        target_w = shape[3] if len(shape) == 4 and isinstance(shape[3], int) and shape[3] > 0 else self.max_width
         decoder_mode = pack.manifest.recognition.onnx_decoder
 
         results: list[RecognitionOutput] = []
         for crop in crops:
-            tensor = self.preprocess_crop(crop, channels=channels, dynamic_width=dynamic_width)
+            tensor = self.preprocess_crop(
+                crop,
+                channels=channels,
+                dynamic_width=dynamic_width,
+                target_height=target_h,
+                target_max_width=target_w,
+            )
             logits = session.run(None, {input_name: tensor})[0]
             if decoder_mode == "autoregressive":
                 text, conf = self.autoregressive_greedy_decode(logits, pack.manifest.script.charset)

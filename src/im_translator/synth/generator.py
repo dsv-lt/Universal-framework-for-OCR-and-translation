@@ -69,6 +69,9 @@ def generate_dataset(
     proper_noun_ratio: float = 0.15,
 ) -> Path:
     """Generate a synthetic OCR/VLM dataset (`images/` + `labels.jsonl`) on disk."""
+    if mode not in ("line", "block"):
+        raise ValueError(f"Unsupported dataset generation mode {mode!r}; expected 'line' or 'block'.")
+
     out_dir = output_dir.resolve()
     images_dir = out_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)

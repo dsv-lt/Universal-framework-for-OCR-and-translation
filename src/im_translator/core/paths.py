@@ -2,16 +2,29 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+import ipaddress
 import os
+from pathlib import Path
 import platform
 import re
-from functools import lru_cache
-from pathlib import Path
+from urllib.parse import urlparse
 
 _WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
 _WIN_DRIVE_ROOT_RE = re.compile(r"^([A-Za-z]):$")
 _WSL_MNT_RE = re.compile(r"^/mnt/([a-zA-Z])(?:/(.*))?$")
 PACK_ID_RE = re.compile(r"^[a-z0-9_-]+$")
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "metadata.google.internal",
+        "metadata.azure.internal",
+        "100.100.100.200",
+        "fd00:ec2::254",
+        "instance-data",
+    }
+)
+_AWS_IPV6_METADATA_IP = ipaddress.ip_address("fd00:ec2::254")
 
 __all__ = [
     "PACK_ID_RE",
@@ -19,10 +32,53 @@ __all__ = [
     "is_wsl",
     "normalize_user_path",
     "safe_resolve_under",
+    "validate_llm_http_url",
     "validate_pack_id",
     "win_to_wsl_path",
     "wsl_to_win_path",
 ]
+
+
+def validate_llm_http_url(url: str) -> str:
+    """Validate an HTTP(S) LLM endpoint URL and block SSRF / cloud-metadata hosts."""
+    cleaned = url.strip()
+    if not cleaned or "\r" in cleaned or "\n" in cleaned:
+        raise ValueError("LLM URL must be a valid http:// or https:// URL.")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("LLM URL must be a valid http:// or https:// URL.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Embedded credentials in LLM URL are not permitted.")
+    _ = parsed.port
+
+    host = parsed.hostname.lower().rstrip(".")
+    if not host:
+        raise ValueError("LLM URL must include a valid hostname.")
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"Blocked metadata host: {host}")
+
+    ip_candidate = host.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(ip_candidate)
+    except ValueError:
+        if "%" in host:
+            raise ValueError(f"Invalid hostname in LLM URL: {host!r}") from None
+        return cleaned
+
+    mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
+    eff = mapped or ip
+    if (
+        ip.is_link_local
+        or eff.is_link_local
+        or ip.is_unspecified
+        or eff.is_unspecified
+        or ip.is_multicast
+        or eff.is_multicast
+        or str(eff) in ("169.254.169.254", "100.100.100.200")
+        or ip == _AWS_IPV6_METADATA_IP
+    ):
+        raise ValueError(f"Blocked unsafe or metadata IP address: {host}")
+    return cleaned
 
 
 def validate_pack_id(pack_id: str) -> str:

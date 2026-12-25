@@ -33,6 +33,7 @@ class SpriteGlyphRenderer:
         self.case_sensitive = case_sensitive
         self.direction = direction
         self._cache: dict[str, Image.Image] = {}
+        self._resized_cache: dict[tuple[str, int, int], Image.Image] = {}
 
     @classmethod
     def from_pack(cls, pack: LoadedPack) -> "SpriteGlyphRenderer":
@@ -66,13 +67,19 @@ class SpriteGlyphRenderer:
 
     def _pick_sprite(self, entry: GlyphMetaEntry, rng: np.random.Generator) -> Image.Image:
         idx = int(rng.integers(0, len(entry.files))) if len(entry.files) > 1 else 0
-        sprite = self._load_sprite(entry.files[idx])
+        rel_file = entry.files[idx]
+        sprite = self._load_sprite(rel_file)
         target_h = max(4, int(round(self.meta.default_height * entry.scale)))
         scale = target_h / max(sprite.height, 1)
         target_w = max(2, int(round(sprite.width * scale)))
-        if (target_w, target_h) != sprite.size:
-            return sprite.resize((target_w, target_h), Image.Resampling.BICUBIC)
-        return sprite.copy()
+        if (target_w, target_h) == sprite.size:
+            return sprite
+        cache_key = (rel_file, target_w, target_h)
+        cached = self._resized_cache.get(cache_key)
+        if cached is None:
+            cached = sprite.resize((target_w, target_h), Image.Resampling.BICUBIC)
+            self._resized_cache[cache_key] = cached
+        return cached
 
     def _cluster_line(self, line: str) -> list[list[str]]:
         """Group base characters with any following combining marks so RTL reversal preserves attachments."""
@@ -120,10 +127,18 @@ class SpriteGlyphRenderer:
                         cursor_y += int(space_adv * 0.6)
                         continue
                     sprite = self._pick_sprite(entry, gen)
-                    if entry.is_combining and last_box is not None:
+                    is_comb = entry.is_combining or unicodedata.combining(ch) > 0
+                    if is_comb and last_box is not None:
                         bx, by, bw, bh = last_box
-                        px = bx + int(round(bw * entry.anchor_offset[0]))
-                        py = by + int(round(bh * entry.anchor_offset[1]))
+                        anchor_y = by
+                        if entry.anchor == "top":
+                            anchor_y = by - sprite.height // 2
+                        elif entry.anchor == "bottom":
+                            anchor_y = by + bh - sprite.height // 2
+                        elif entry.anchor == "center":
+                            anchor_y = by + (bh - sprite.height) // 2
+                        px = bx + (bw - sprite.width) // 2 + int(round(bw * entry.anchor_offset[0]))
+                        py = anchor_y + int(round(bh * entry.anchor_offset[1]))
                         placements.append((px, py, sprite))
                     else:
                         px = col_x + max(0, (base_h - sprite.width) // 2)
@@ -155,7 +170,8 @@ class SpriteGlyphRenderer:
                         cursor_x += int(space_adv * 0.6)
                         continue
                     sprite = self._pick_sprite(entry, gen)
-                    if entry.is_combining and last_box is not None:
+                    is_comb = entry.is_combining or unicodedata.combining(ch) > 0
+                    if is_comb and last_box is not None:
                         bx, by, bw, bh = last_box
                         anchor_y = by
                         if entry.anchor == "top":

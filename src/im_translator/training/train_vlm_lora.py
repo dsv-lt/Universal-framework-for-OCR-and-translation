@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 from typing import Any
 
 from im_translator.core.pack_loader import load_pack
+from im_translator.core.paths import safe_resolve_under, validate_pack_id
 from im_translator.training.schemas import TrainVLMLoRAConfig
 
 
@@ -20,23 +22,48 @@ def prepare_vlm_lora_training(
     packs_dir: Path,
 ) -> dict[str, Any]:
     """Validate dataset & pack for VLM LoRA fine-tuning and return reproducible plan."""
-    pack = load_pack(packs_dir / config.pack_id)
-    dataset_path = Path(config.dataset_path).resolve()
+    validate_pack_id(config.pack_id)
+    pack = load_pack(safe_resolve_under(packs_dir, config.pack_id))
+    raw_path = Path(config.dataset_path).resolve()
+    if raw_path.is_dir():
+        try:
+            resolved_jsonl = _resolve_jsonl_path(raw_path)
+            dataset_exists = True
+        except FileNotFoundError:
+            resolved_jsonl = raw_path
+            dataset_exists = False
+    else:
+        resolved_jsonl = raw_path
+        dataset_exists = resolved_jsonl.is_file()
+
     deps = check_vlm_train_dependencies()
     missing = [name for name, ok in deps.items() if not ok]
 
-    dataset_exists = dataset_path.is_file()
     sample_count = 0
     if dataset_exists:
-        with dataset_path.open("r", encoding="utf-8") as fh:
-            sample_count = sum(1 for line in fh if line.strip())
+        try:
+            with resolved_jsonl.open("r", encoding="utf-8") as fh:
+                for raw_line in fh:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        img_val = obj.get("image")
+                        txt_val = obj.get("text")
+                        has_img = isinstance(img_val, str) and bool(img_val.strip())
+                        has_txt = txt_val is not None and bool(str(txt_val).strip())
+                        if has_img and has_txt:
+                            sample_count += 1
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ValueError(f"Invalid JSONL dataset '{resolved_jsonl}': {exc}") from exc
 
     return {
         "stage": "train_vlm_lora",
         "pack_id": pack.pack_id,
         "base_model": config.base_model,
         "finetune_vision_layers": config.finetune_vision_layers,
-        "dataset_path": str(dataset_path),
+        "dataset_path": str(resolved_jsonl),
         "dataset_exists": dataset_exists,
         "sample_count": sample_count,
         "output_dir": str(Path(config.output_dir).resolve()),
@@ -57,23 +84,32 @@ def _resolve_jsonl_path(dataset_path: str | Path) -> Path:
     if path.is_file():
         return path
     for candidate in ("train.jsonl", "labels.jsonl", "val.jsonl"):
-        if (path / candidate).exists():
+        if (path / candidate).is_file():
             return path / candidate
     raise FileNotFoundError(f"Could not locate JSONL dataset file in '{path}'.")
 
 
 def _load_jsonl_samples(jsonl_path: Path, max_samples: int | None = None) -> list[dict[str, Any]]:
-    import json
-
     samples: list[dict[str, Any]] = []
     base_dir = jsonl_path.parent
-    for raw_line in jsonl_path.read_text(encoding="utf-8").splitlines():
+    try:
+        lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid JSONL dataset '{jsonl_path}': {exc}") from exc
+
+    for raw_line in lines:
         if not raw_line.strip():
             continue
-        item = json.loads(raw_line)
+        try:
+            item = json.loads(raw_line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSONL dataset '{jsonl_path}': {exc}") from exc
+        if not isinstance(item, dict):
+            continue
         img_rel = item.get("image")
-        text = str(item.get("text", "")).strip()
-        if not img_rel or not text:
+        raw_text = item.get("text")
+        text = "" if raw_text is None else str(raw_text).strip()
+        if not img_rel or not isinstance(img_rel, str) or not img_rel.strip() or not text:
             continue
         img_path = Path(img_rel) if Path(img_rel).is_absolute() else (base_dir / img_rel)
         if not img_path.exists():
@@ -94,7 +130,7 @@ def _ensure_min_image_size(pil_img: Any, min_side: int = 28) -> Any:
         return pil_img
     scale = max(min_side / max(w, 1), min_side / max(h, 1))
     return pil_img.resize(
-        (max(min_side, int(round(w * scale))), max(min_side, int(round(h * scale)))),
+        (max(min_side, round(w * scale)), max(min_side, round(h * scale))),
         _PILImage.Resampling.BICUBIC,
     )
 
@@ -179,19 +215,27 @@ def run_vlm_lora_training(
     import random
     import time
 
-    import torch
-    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+    validate_pack_id(config.pack_id)
+    pack_dir = safe_resolve_under(packs_dir, config.pack_id)
+
+    try:
+        import torch
+        from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+        from transformers import (
+            AutoProcessor,
+            BitsAndBytesConfig,
+            Qwen2_5_VLForConditionalGeneration,
+            get_cosine_schedule_with_warmup,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "VLM LoRA training requires PyTorch, Transformers, and PEFT. "
+            "Install with: pip install 'im-translator[vlm,train]'"
+        ) from exc
+
     from PIL import Image as _PILImage
-    from transformers import (
-        AutoProcessor,
-        BitsAndBytesConfig,
-        Qwen2_5_VLForConditionalGeneration,
-        get_cosine_schedule_with_warmup,
-    )
 
-    from im_translator.core.pack_loader import load_pack
-
-    pack = load_pack(packs_dir / config.pack_id)
+    pack = load_pack(pack_dir)
     prompt_text = pack.manifest.recognition.vlm_prompt
     train_jsonl = _resolve_jsonl_path(config.dataset_path)
     train_samples = _load_jsonl_samples(train_jsonl)
@@ -431,7 +475,7 @@ def run_vlm_lora_training(
 
     result: dict[str, Any] = {
         "stage": "train_vlm_lora",
-        "pack_id": config.pack_id,
+        "pack_id": pack.pack_id,
         "base_model": config.base_model,
         "output_dir": str(output_dir),
         "train_samples": len(train_samples),

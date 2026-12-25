@@ -16,7 +16,7 @@ from im_translator.core.schemas import (
     DetectorType,
 )
 from im_translator.detection.base import ModelNotInstalledError, TextDetector
-from im_translator.detection.craft import _select_onnx_providers
+from im_translator.detection.craft import _ensure_rgb_uint8, _select_onnx_providers
 from im_translator.detection.dewarp import order_polygon_points
 
 
@@ -51,6 +51,7 @@ class DBNetDetector(TextDetector):
     @staticmethod
     def preprocess(image: np.ndarray, max_side: int = 1280) -> tuple[np.ndarray, float, float]:
         """Resize RGB image to multiple of 32, convert RGB->BGR (PaddleOCR/DBNet convention), and normalize."""
+        image = _ensure_rgb_uint8(image)
         h, w = image.shape[:2]
         scale = min(max_side / max(h, w), 1.0)
         target_h = max(32, int(math.ceil((h * scale) / 32.0) * 32))
@@ -126,6 +127,7 @@ class DBNetDetector(TextDetector):
         return regions
 
     def detect(self, image: np.ndarray, config: DetectionConfig) -> list[DetectedRegion]:
+        image = _ensure_rgb_uint8(image)
         session = self._ensure_session()
         tensor, _, _ = self.preprocess(image)
         input_name = session.get_inputs()[0].name

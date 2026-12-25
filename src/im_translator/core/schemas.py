@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from enum import Enum
+import math
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class LanguageClass(str, Enum):
@@ -58,6 +59,8 @@ class BackgroundStyle(str, Enum):
 
 
 class GlyphMetaEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     files: list[str] = Field(min_length=1)
     baseline_offset: float = 0.0
     scale: float = Field(default=1.0, gt=0.0)
@@ -68,6 +71,8 @@ class GlyphMetaEntry(BaseModel):
 
 
 class GlyphsMetaConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     default_height: int = Field(default=64, ge=8, le=1024)
     default_advance_ratio: float = Field(default=0.85, gt=0.0)
     space_width_ratio: float = Field(default=0.55, gt=0.0)
@@ -142,6 +147,8 @@ class TranslationConfig(BaseModel):
 
 
 class PackManifest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: str = Field(pattern=r"^[a-z0-9_-]+$")
     name: str = Field(min_length=1)
     version: str = "0.1.0"
@@ -157,6 +164,8 @@ class PackManifest(BaseModel):
 
 
 class GlossaryEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     term: str = Field(min_length=1)
     en: str = Field(min_length=1)
     pos: str = ""
@@ -172,6 +181,14 @@ class DetectedRegion(BaseModel):
     detector: DetectorType = DetectorType.CRAFT
     granularity: DetectionGranularity = DetectionGranularity.LINE
     enabled: bool = True
+
+    @field_validator("polygon")
+    @classmethod
+    def validate_finite_polygon(cls, v: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        for x, y in v:
+            if not (math.isfinite(x) and math.isfinite(y)):
+                raise ValueError("Polygon coordinates must be finite numbers.")
+        return v
 
 
 class PostprocessResult(BaseModel):

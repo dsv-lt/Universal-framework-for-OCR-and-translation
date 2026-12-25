@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import io
-import ipaddress
 import json
 import os
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from urllib.parse import ParseResult, urlparse
 
 import numpy as np
@@ -16,7 +15,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from im_translator import __version__
@@ -31,6 +30,7 @@ from im_translator.core.paths import (
     format_display_path,
     normalize_user_path,
     safe_resolve_under,
+    validate_llm_http_url,
     validate_pack_id,
 )
 from im_translator.core.pipeline import TranslationPipeline
@@ -74,6 +74,7 @@ from im_translator.translation.client import OpenAICompatibleClient
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_IMAGE_PIXELS = 25_000_000
+MAX_REGIONS = 500
 
 
 class ValidatePackRequest(BaseModel):
@@ -113,6 +114,21 @@ class TrainPlanRequest(BaseModel):
     epochs: int = 10
 
 
+class SettingsUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    packs_dir: str = Field(default_factory=lambda: format_display_path(detect_project_root() / "packs"))
+    models_dir: str = Field(default_factory=lambda: format_display_path(detect_project_root() / "models"))
+    datasets_dir: str = Field(default_factory=lambda: format_display_path(detect_project_root() / "datasets"))
+    device: Literal["auto", "cuda", "cpu", "dml", "mps"] = "auto"
+    llm_base_url: str = "http://127.0.0.1:8080/v1"
+    llm_api_key: str = "not-needed"
+    llm_model: str = "local-model"
+    default_target_lang: str = "ru"
+    allow_unsafe_postprocess: Optional[bool] = None
+    trusted_pack_ids: Optional[list[str]] = None
+
+
 def _resolve_pack_dir(packs_path: Path, pack_id: str) -> Path:
     try:
         validate_pack_id(pack_id)
@@ -122,19 +138,11 @@ def _resolve_pack_dir(packs_path: Path, pack_id: str) -> Path:
 
 
 def _validate_http_url(url: str) -> ParseResult:
-    parsed = urlparse(url.strip())
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
-        raise HTTPException(status_code=400, detail="LLM URL must be a valid http:// or https:// URL.")
-    host = parsed.hostname.lower()
-    if host in ("169.254.169.254", "metadata.google.internal"):
-        raise HTTPException(status_code=400, detail=f"Blocked metadata host: {host}")
     try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_link_local:
-            raise HTTPException(status_code=400, detail=f"Blocked link-local IP: {host}")
-    except ValueError:
-        pass
-    return parsed
+        cleaned = validate_llm_http_url(url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return urlparse(cleaned)
 
 
 def _same_url_origin(a: str, b: str) -> bool:
@@ -198,11 +206,25 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
     @application.middleware("http")
     async def verify_same_origin(request: Request, call_next: Any) -> Any:
         if request.url.path.startswith("/api/") and request.method not in ("GET", "HEAD", "OPTIONS"):
+            host_header = (request.headers.get("host") or "").strip().lower()
+            if request.headers.get("sec-fetch-site", "").strip().lower() == "cross-site":
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Cross-origin state-changing request rejected."},
+                )
             origin = request.headers.get("origin")
-            if origin:
-                origin_netloc = urlparse(origin).netloc.lower()
-                host_header = (request.headers.get("host") or "").lower()
-                if origin_netloc != host_header:
+            referer = request.headers.get("referer")
+            if origin is not None:
+                origin_clean = origin.strip()
+                origin_netloc = urlparse(origin_clean).netloc.lower()
+                if origin_clean.lower() == "null" or not origin_netloc or origin_netloc != host_header:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Cross-origin state-changing request rejected."},
+                    )
+            elif referer is not None:
+                ref_netloc = urlparse(referer.strip()).netloc.lower()
+                if not ref_netloc or ref_netloc != host_header:
                     return JSONResponse(
                         status_code=403,
                         content={"detail": "Cross-origin state-changing request rejected."},
@@ -443,6 +465,16 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
         if regions_json:
             try:
                 parsed = json.loads(regions_json)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid regions_json: {exc}") from exc
+            if not isinstance(parsed, list):
+                raise HTTPException(status_code=400, detail="Invalid regions_json: expected a JSON array.")
+            if len(parsed) > MAX_REGIONS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"regions_json exceeds maximum limit of {MAX_REGIONS} regions.",
+                )
+            try:
                 regions_override = [DetectedRegion.model_validate(item) for item in parsed]
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid regions_json: {exc}") from exc
@@ -531,6 +563,8 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
                 return prepare_conlang_lora_training(cfg_txt, s.packs_path)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         raise HTTPException(status_code=400, detail=f"Unsupported training mode: {req.mode}")
 
     @application.get("/api/settings")
@@ -546,26 +580,54 @@ def create_app(settings_override: AppSettings | None = None) -> FastAPI:
         return formatted.masked_dump()
 
     @application.put("/api/settings")
-    def update_settings_endpoint(new_settings: AppSettings) -> dict[str, Any]:
-        _validate_http_url(new_settings.llm_base_url)
+    def update_settings_endpoint(req: SettingsUpdateRequest) -> dict[str, Any]:
+        _validate_http_url(req.llm_base_url)
         cur = get_settings()
-        resolved_key = new_settings.llm_api_key
+        resolved_key = req.llm_api_key
         if resolved_key == "********":
-            if _same_url_origin(new_settings.llm_base_url, cur.llm_base_url):
+            if _same_url_origin(req.llm_base_url, cur.llm_base_url):
                 resolved_key = cur.llm_api_key
             else:
                 resolved_key = "not-needed"
 
-        formatted = new_settings.model_copy(
+        allow_unsafe = (
+            cur.allow_unsafe_postprocess
+            if req.allow_unsafe_postprocess is None
+            else req.allow_unsafe_postprocess
+        )
+        trusted_ids = (
+            list(cur.trusted_pack_ids)
+            if req.trusted_pack_ids is None
+            else list(req.trusted_pack_ids)
+        )
+
+        candidate = AppSettings(
+            packs_dir=req.packs_dir,
+            models_dir=req.models_dir,
+            datasets_dir=req.datasets_dir,
+            device=req.device,
+            llm_base_url=req.llm_base_url.strip(),
+            llm_api_key=resolved_key,
+            llm_model=req.llm_model,
+            default_target_lang=req.default_target_lang,
+            allow_unsafe_postprocess=allow_unsafe,
+            trusted_pack_ids=trusted_ids,
+        )
+        formatted = candidate.model_copy(
             update={
-                "packs_dir": format_display_path(new_settings.packs_path),
-                "models_dir": format_display_path(new_settings.models_path),
-                "datasets_dir": format_display_path(new_settings.datasets_path),
-                "llm_api_key": resolved_key,
+                "packs_dir": format_display_path(candidate.packs_path),
+                "models_dir": format_display_path(candidate.models_path),
+                "datasets_dir": format_display_path(candidate.datasets_path),
             }
         )
         configure_runtime_caches(formatted, overwrite=True)
-        if formatted.models_dir != cur.models_dir or formatted.device != cur.device:
+        if (
+            formatted.models_dir != cur.models_dir
+            or formatted.device != cur.device
+            or formatted.llm_base_url != cur.llm_base_url
+            or formatted.llm_model != cur.llm_model
+            or formatted.effective_llm_api_key != cur.effective_llm_api_key
+        ):
             application.state.model_manager.clear()
         application.state.settings = formatted
         saved_to = save_settings(formatted)

@@ -35,14 +35,25 @@ def prepare_conlang_lora_training(
     dataset_exists = jsonl_path.is_file()
     valid_pairs = 0
     if dataset_exists:
-        with jsonl_path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                obj = json.loads(line)
-                if isinstance(obj, dict) and obj.get("source") and obj.get("en"):
-                    valid_pairs += 1
+        try:
+            with jsonl_path.open("r", encoding="utf-8") as fh:
+                for raw_line in fh:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        src_val = obj.get("source")
+                        en_val = obj.get("en")
+                        if (
+                            src_val is not None
+                            and bool(str(src_val).strip())
+                            and en_val is not None
+                            and bool(str(en_val).strip())
+                        ):
+                            valid_pairs += 1
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ValueError(f"Invalid JSONL dataset '{jsonl_path}': {exc}") from exc
 
     recommendation = (
         "Dataset < 500 pairs: prefer GlossaryRAG + grammar.md without LoRA training."
@@ -71,12 +82,24 @@ def _load_parallel_pairs(jsonl_path: Path) -> list[dict[str, str]]:
     if not jsonl_path.is_file():
         raise FileNotFoundError(f"Conlang parallel JSONL dataset not found: '{jsonl_path}'.")
     pairs: list[dict[str, str]] = []
-    for raw_line in jsonl_path.read_text(encoding="utf-8").splitlines():
+    try:
+        lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid JSONL dataset '{jsonl_path}': {exc}") from exc
+
+    for raw_line in lines:
         if not raw_line.strip():
             continue
-        item = json.loads(raw_line)
-        src = str(item.get("source", "")).strip()
-        en = str(item.get("en", "")).strip()
+        try:
+            item = json.loads(raw_line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSONL dataset '{jsonl_path}': {exc}") from exc
+        if not isinstance(item, dict):
+            continue
+        src_val = item.get("source")
+        en_val = item.get("en")
+        src = "" if src_val is None else str(src_val).strip()
+        en = "" if en_val is None else str(en_val).strip()
         if src and en:
             pairs.append({"source": src, "en": en})
     if not pairs:
@@ -91,17 +114,25 @@ def run_conlang_lora_training(
     """Run QLoRA causal-LM SFT (`[Source] -> EN`) formatted via `GlossaryRAG`."""
     import gc
 
-    import torch
-    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
-    from transformers import (
-        AutoModelForCausalLM,
-        AutoTokenizer,
-        BitsAndBytesConfig,
-        get_cosine_schedule_with_warmup,
-    )
-
     validate_pack_id(config.pack_id)
-    pack = load_pack(safe_resolve_under(packs_dir, config.pack_id))
+    pack_dir = safe_resolve_under(packs_dir, config.pack_id)
+
+    try:
+        import torch
+        from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+        from transformers import (
+            AutoModelForCausalLM,
+            AutoTokenizer,
+            BitsAndBytesConfig,
+            get_cosine_schedule_with_warmup,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "Conlang LoRA training requires PyTorch, Transformers, and PEFT. "
+            "Install with: pip install 'im-translator[vlm,train]'"
+        ) from exc
+
+    pack = load_pack(pack_dir)
     rag = GlossaryRAG.from_pack(pack)
     pairs = _load_parallel_pairs(Path(config.dataset_jsonl).resolve())
 

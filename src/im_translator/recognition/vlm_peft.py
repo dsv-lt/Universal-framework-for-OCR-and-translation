@@ -44,7 +44,13 @@ class VLMPeftRecognizer(TextRecognizer):
     def _load_processor(self, proc_src: str) -> Any:
         if proc_src in self._processors:
             return self._processors[proc_src]
-        from transformers import AutoProcessor
+        try:
+            from transformers import AutoProcessor
+        except ImportError as exc:
+            raise ImportError(
+                "torch, transformers, and peft are required for VLMPeftRecognizer. "
+                "Install with: pip install 'im-translator[vlm]'"
+            ) from exc
 
         try:
             processor = AutoProcessor.from_pretrained(proc_src, local_files_only=True)
@@ -157,7 +163,13 @@ class VLMPeftRecognizer(TextRecognizer):
                     f"VLM LoRA adapter not found at '{format_display_path(adapter_path) if adapter_path else adapter_path}' for pack '{pack.pack_id}'."
                 )
 
-        import torch
+        try:
+            import torch
+        except ImportError as exc:
+            raise ImportError(
+                "torch, transformers, and peft are required for VLMPeftRecognizer. "
+                "Install with: pip install 'im-translator[vlm]'"
+            ) from exc
 
         model, processor, adapter_mode = self._load_model(base_model, adapter_path)
         prompt = pack.manifest.recognition.vlm_prompt

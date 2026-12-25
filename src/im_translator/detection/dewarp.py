@@ -18,6 +18,8 @@ from im_translator.core.schemas import (
 def order_polygon_points(pts: np.ndarray) -> np.ndarray:
     """Order polygon vertices canonically as [top-left, top-right, bottom-right, bottom-left]."""
     pts_arr = np.asarray(pts, dtype=np.float32).reshape(-1, 2)
+    if not np.all(np.isfinite(pts_arr)):
+        raise ValueError("Polygon contains non-finite coordinates.")
     if len(pts_arr) > 4:
         rect = cv2.minAreaRect(pts_arr)
         pts_arr = cv2.boxPoints(rect).astype(np.float32)
@@ -39,6 +41,14 @@ def dewarp_polygon(
     padding: int = 4,
 ) -> np.ndarray:
     """Apply perspective transform to straighten a quadrilateral text region."""
+    if (
+        not isinstance(image, np.ndarray)
+        or image.ndim not in (2, 3)
+        or image.shape[0] <= 0
+        or image.shape[1] <= 0
+    ):
+        raise ValueError("Input image is empty or has invalid dimensions.")
+
     src = order_polygon_points(np.asarray(polygon, dtype=np.float32))
     tl, tr, br, bl = src
 
@@ -50,7 +60,14 @@ def dewarp_polygon(
     height_right = float(np.linalg.norm(br - tr))
     dst_h = max(int(round(max(height_left, height_right))), 2)
 
-    pad = max(int(padding), 0)
+    h_img, w_img = image.shape[:2]
+    max_dim = max(64, min(max(w_img, h_img) * 2, 4096))
+    if dst_w > max_dim or dst_h > max_dim:
+        scale = max_dim / float(max(dst_w, dst_h))
+        dst_w = max(2, int(round(dst_w * scale)))
+        dst_h = max(2, int(round(dst_h * scale)))
+
+    pad = min(max(int(padding), 0), 128)
     dst = np.array(
         [
             [pad, pad],
@@ -105,7 +122,7 @@ def _merge_horizontal_line(
         h_min = min(ph, ch)
         h_max = max(ph, ch)
         gap = cx1 - px2
-        if h_max <= 2.2 * h_min and gap <= merge_gap_ratio * h_min:
+        if prev.enabled == current.enabled and h_max <= 2.2 * h_min and gap <= merge_gap_ratio * h_min:
             merged[-1] = _merge_two_regions(prev, current)
         else:
             merged.append(current)
@@ -127,7 +144,7 @@ def _merge_vertical_column(
         w_min = min(pw, cw)
         w_max = max(pw, cw)
         gap = cy1 - py2
-        if w_max <= 2.2 * w_min and gap <= merge_gap_ratio * w_min:
+        if prev.enabled == current.enabled and w_max <= 2.2 * w_min and gap <= merge_gap_ratio * w_min:
             merged[-1] = _merge_two_regions(prev, current)
         else:
             merged.append(current)
@@ -160,10 +177,12 @@ def group_and_sort_regions(
             w = max(x2 - x1, 1.0)
             placed = False
             for col in columns:
-                cx1, _, cx2, _ = _bbox(col[0].polygon)
-                col_cx = (cx1 + cx2) / 2.0
-                col_w = max(cx2 - cx1, 1.0)
-                overlap = min(x2, cx2) - max(x1, cx1)
+                col_boxes = [_bbox(r.polygon) for r in col]
+                col_x1 = sum(b[0] for b in col_boxes) / len(col_boxes)
+                col_x2 = sum(b[2] for b in col_boxes) / len(col_boxes)
+                col_cx = (col_x1 + col_x2) / 2.0
+                col_w = max(col_x2 - col_x1, 1.0)
+                overlap = min(x2, col_x2) - max(x1, col_x1)
                 same_scale = max(w, col_w) <= 2.2 * min(w, col_w)
                 if same_scale and (overlap >= 0.40 * min(w, col_w) or abs(cx - col_cx) <= 0.50 * min(w, col_w)):
                     col.append(reg)
@@ -190,10 +209,12 @@ def group_and_sort_regions(
             h = max(y2 - y1, 1.0)
             placed = False
             for line in lines:
-                _, ly1, _, ly2 = _bbox(line[0].polygon)
-                line_cy = (ly1 + ly2) / 2.0
-                line_h = max(ly2 - ly1, 1.0)
-                overlap = min(y2, ly2) - max(y1, ly1)
+                line_boxes = [_bbox(r.polygon) for r in line]
+                line_y1 = sum(b[1] for b in line_boxes) / len(line_boxes)
+                line_y2 = sum(b[3] for b in line_boxes) / len(line_boxes)
+                line_cy = (line_y1 + line_y2) / 2.0
+                line_h = max(line_y2 - line_y1, 1.0)
+                overlap = min(y2, line_y2) - max(y1, line_y1)
                 same_scale = max(h, line_h) <= 2.2 * min(h, line_h)
                 if same_scale and (overlap >= 0.40 * min(h, line_h) or abs(cy - line_cy) <= 0.50 * min(h, line_h)):
                     line.append(reg)
@@ -257,12 +278,31 @@ def detect_contours_fallback(
     min_area: int = 120,
 ) -> list[DetectedRegion]:
     """Heuristic adaptive-threshold contour detector used only when demo fallback is requested."""
-    if image.ndim == 3:
-        gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    if (
+        not isinstance(image, np.ndarray)
+        or image.size == 0
+        or image.ndim not in (2, 3)
+        or image.shape[0] == 0
+        or image.shape[1] == 0
+    ):
+        return []
+
+    src = np.ascontiguousarray(image, dtype=np.uint8)
+    if src.ndim == 3:
+        if src.shape[2] == 4:
+            gray = cv2.cvtColor(src, cv2.COLOR_RGBA2GRAY)
+        elif src.shape[2] == 3:
+            gray = cv2.cvtColor(src, cv2.COLOR_RGB2GRAY)
+        elif src.shape[2] == 1:
+            gray = src[:, :, 0].copy()
+        else:
+            return []
     else:
-        gray = image.copy()
+        gray = src.copy()
 
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    if float(np.median(blur)) < 110.0:
+        blur = 255 - blur
     thresh = cv2.adaptiveThreshold(
         blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 11
     )

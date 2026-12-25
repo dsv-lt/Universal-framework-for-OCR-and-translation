@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import shutil
 from pathlib import Path
@@ -42,7 +43,10 @@ from im_translator.synth.augmentations import _apply_geometric_warp
 from im_translator.synth.generator import generate_dataset
 from im_translator.synth.renderer_sprites import SpriteGlyphRenderer
 from im_translator.training.schemas import TrainOnnxOCRConfig
-from im_translator.training.train_onnx_ocr import run_onnx_ocr_training
+from im_translator.training.train_onnx_ocr import (
+    prepare_onnx_ocr_training,
+    run_onnx_ocr_training,
+)
 from im_translator.translation.client import OpenAICompatibleClient
 from im_translator.translation.pivot import PivotTranslator
 from im_translator.translation.rag import GlossaryRAG
@@ -391,9 +395,16 @@ def test_b8_autoregressive_decoder_and_tiny_crnn_trainer(tmp_path: Path) -> None
         batch_size=2,
         export_onnx=False,
     )
-    summary = run_onnx_ocr_training(cfg, packs_dir=packs_dir)
-    assert summary["train_samples"] == 4
-    assert Path(summary["checkpoint_path"]).is_file()
+    if importlib.util.find_spec("torch") is None:
+        plan = prepare_onnx_ocr_training(cfg, packs_dir=packs_dir)
+        assert plan["ready"] is False
+        assert "torch" in plan["missing_dependencies"]
+        with pytest.raises(ImportError, match="im-translator"):
+            run_onnx_ocr_training(cfg, packs_dir=packs_dir)
+    else:
+        summary = run_onnx_ocr_training(cfg, packs_dir=packs_dir)
+        assert summary["train_samples"] == 4
+        assert Path(summary["checkpoint_path"]).is_file()
 
 
 def test_b9_rtl_combining_diacritics_and_rag_pua_and_prefix(tmp_path: Path) -> None:

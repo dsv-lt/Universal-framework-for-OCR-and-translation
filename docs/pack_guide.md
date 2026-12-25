@@ -57,7 +57,7 @@
    - `advance_ratio`: ширина шага до следующей буквы.
    - Для **абугид и диакритики**: укажите `is_combining: true`, `anchor: "top" | "bottom" | "center"` и `anchor_offset: [dx, dy]` — генератор наложит знак на предыдущий базовый символ.
 
-> **Совет по именам файлов на Windows/NTFS:** файловая система Windows не различает `A.png` и `a.png`! Для заглавных и строчных букв обязательно используйте разные имена, например `upper_A.png` и `lower_a.png` (и пропишите их в `glyphs_meta.yaml`).
+> **Совет по именам файлов на Windows/NTFS:** файловая система Windows не различает `A.png` и `a.png`. Для заглавных и строчных букв используйте разные имена, например `upper_A.png` и `lower_a.png` (и пропишите их в `glyphs_meta.yaml`).
 
 ### Вариант Б: `renderer: font` (`font.ttf` / `.otf`)
 Подходит для Тенгвара, Ауребеша, клингонского и любых письменностей с готовым векторным шрифтом:
@@ -80,7 +80,7 @@
   1. Скопируйте `docs/templates/postprocess.template.py` в `packs/<pack_id>/postprocess.py`.
   2. Реализуйте функцию с фиксированной сигнатурой:
      ```python
-     def transform(raw_text: str, context: dict) -> dict:
+     def transform(raw_text: str, context: dict | None = None) -> dict:
          return {
              "text": decoded_text,
              "original_script": raw_text,
@@ -88,6 +88,7 @@
              "metadata": {},
          }
      ```
+     AST-валидатор проверяет, что `transform` принимает 2 позиционных аргумента `(raw_text, context=None)` (или `*args`), не имеет более 2 обязательных позиционных параметров и не требует дополнительных keyword-only аргументов. При ленивой загрузке в рантайме модуль регистрируется в `sys.modules` под `RLock`, поэтому допускается использование `@dataclass` совместно с `from __future__ import annotations`.
   3. Пользователь в Web UI или CLI сможет в любой момент отключить этот слой тумблером (например, для отладки сырого вывода OCR).
 
 ---
@@ -101,8 +102,8 @@
 ## Шаг 5. Валидация пакета
 
 Команда `validate-pack` (и кнопка **Validate Pack** в Web UI) автоматически проверяет:
-- синтаксис и схему `manifest.yaml`;
+- синтаксис и строгую схему `manifest.yaml`, `glyphs_meta.yaml` и `glossary.json` (`ConfigDict(extra="forbid")`: неизвестные и опечаточные поля отклоняются);
 - принадлежность всех относительных путей внутри пакета (`Path Traversal` запрещён);
 - существование всех файлов спрайтов из `glyphs_meta.yaml` и наличие альфа-канала / валидных размеров (или загрузку `font.ttf`);
-- синтаксис `postprocess.py` и сигнатуру функции `transform` через безопасный AST-разбор (без выполнения Python-кода; для запуска модуля стороннего пакета в пайплайне добавьте его ID в `trusted_pack_ids` в `config.yaml` или включите `allow_unsafe_postprocess: true`);
+- синтаксис `postprocess.py` и полную сигнатуру функции `transform(raw_text, context=None)` через безопасный AST-разбор (без выполнения Python-кода; для запуска модуля стороннего пакета в пайплайне добавьте его ID в `trusted_pack_ids` в `config.yaml` или включите `allow_unsafe_postprocess: true`);
 - валидность JSON-структуры `glossary.json` и читаемость `grammar.md`.

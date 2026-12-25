@@ -9,6 +9,17 @@ from im_translator.core.pack_loader import LoadedPack
 from im_translator.core.schemas import GlossaryEntry
 
 _TOKEN_RE = re.compile(r"(?:[^\W\d_]|[\uE000-\uF8FF])(?:[\w'-]|[\uE000-\uF8FF])*", flags=re.UNICODE)
+_SOURCE_TAG_RE = re.compile(r"<\s*(/?)\s*source_text(?:\s+[^>]*)?\s*>", flags=re.IGNORECASE)
+
+__all__ = [
+    "GlossaryRAG",
+    "sanitize_source_tag_content",
+]
+
+
+def sanitize_source_tag_content(text: str) -> str:
+    """Neutralize embedded `<source_text>` / `</source_text>` tags to prevent delimiter breakout."""
+    return _SOURCE_TAG_RE.sub(r"<\1source_text_escaped>", text)
 
 
 def _tokenize(text: str) -> list[str]:
@@ -16,7 +27,11 @@ def _tokenize(text: str) -> list[str]:
 
 
 def _contains_phrase(lowered_text: str, phrase: str) -> bool:
-    return re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", lowered_text) is not None
+    parts = [re.escape(p) for p in phrase.split() if p]
+    if not parts:
+        return False
+    pattern = r"\s+".join(parts)
+    return re.search(rf"(?<![\w\uE000-\uF8FF]){pattern}(?![\w\uE000-\uF8FF])", lowered_text) is not None
 
 
 def _common_prefix_len(a: str, b: str) -> int:
@@ -41,7 +56,7 @@ class GlossaryRAG:
         self.source_label = source_label
 
     @classmethod
-    def from_pack(cls, pack: LoadedPack) -> "GlossaryRAG":
+    def from_pack(cls, pack: LoadedPack) -> GlossaryRAG:
         label = pack.manifest.intermediate_lang_code or pack.manifest.name
         return cls(
             glossary=pack.glossary,
@@ -65,11 +80,11 @@ class GlossaryRAG:
             score = 0
 
             # 1. Exact term match (single token or multi-word phrase)
-            if term_l in token_set or (" " in term_l and _contains_phrase(lowered_text, term_l)):
+            if term_l in token_set or (len(term_l.split()) > 1 and _contains_phrase(lowered_text, term_l)):
                 score += 100
 
             # 2. Exact variant match
-            if any(v in token_set or (" " in v and _contains_phrase(lowered_text, v)) for v in variants_l):
+            if any(v in token_set or (len(v.split()) > 1 and _contains_phrase(lowered_text, v)) for v in variants_l):
                 score += 90
 
             # 3. Stem/prefix overlap (helpful for agglutinative suffixes while avoiding short-prefix noise)
@@ -134,9 +149,10 @@ class GlossaryRAG:
             if len(notes_lines) > 1:
                 system_parts.append("\n".join(notes_lines))
 
+        safe_source = sanitize_source_tag_content(source_text)
         messages = [
             {"role": "system", "content": "\n\n".join(system_parts)},
-            {"role": "user", "content": f"Translate to {target_language}:\n\n<source_text>\n{source_text}\n</source_text>"},
+            {"role": "user", "content": f"Translate to {target_language}:\n\n<source_text>\n{safe_source}\n</source_text>"},
         ]
         return messages, hits
 

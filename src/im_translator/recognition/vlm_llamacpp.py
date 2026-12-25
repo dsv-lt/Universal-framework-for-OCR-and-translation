@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import numpy as np
 
+from im_translator.core import paths as _paths
 from im_translator.core.pack_loader import LoadedPack
 from im_translator.core.schemas import RecognitionOutput, RecognizerBackend
 from im_translator.recognition.base import TextRecognizer
@@ -42,6 +44,13 @@ class VLMLlamaCppRecognizer(TextRecognizer):
         return f"{self.base_url}/v1/chat/completions"
 
     def recognize(self, crops: list[np.ndarray], pack: LoadedPack) -> list[RecognitionOutput]:
+        if hasattr(_paths, "validate_llm_http_url"):
+            _paths.validate_llm_http_url(self.base_url)
+        else:
+            parsed = urlparse(self.base_url.strip())
+            if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+                raise ValueError(f"Invalid VLM endpoint URL {self.base_url!r}: http:// or https:// required.")
+
         if not crops:
             return []
 
@@ -77,7 +86,22 @@ class VLMLlamaCppRecognizer(TextRecognizer):
                 resp = client.post(self._endpoint(), json=payload, headers=headers)
                 resp.raise_for_status()
                 data = resp.json()
-                text = data["choices"][0]["message"]["content"].strip()
+                choices = data.get("choices") or []
+                if not choices:
+                    raise ValueError(f"VLM endpoint returned empty choices: {data}")
+                first_choice = choices[0] if isinstance(choices[0], dict) else {}
+                msg = first_choice.get("message")
+                content = msg.get("content") if isinstance(msg, dict) else None
+                if content is None:
+                    text = ""
+                elif isinstance(content, list):
+                    text = "".join(
+                        "" if part.get("text") is None else str(part.get("text", ""))
+                        for part in content
+                        if isinstance(part, dict)
+                    ).strip()
+                else:
+                    text = str(content).strip()
                 outputs.append(
                     RecognitionOutput(
                         text=text,

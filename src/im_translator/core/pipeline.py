@@ -8,6 +8,7 @@ import numpy as np
 
 from im_translator.core.model_manager import ModelManager
 from im_translator.core.pack_loader import LoadedPack
+from im_translator.core.paths import validate_llm_http_url
 from im_translator.core.schemas import (
     DetectedRegion,
     DetectionGranularity,
@@ -43,6 +44,7 @@ class TranslationPipeline:
     def _get_llm_client(self) -> OpenAICompatibleClient:
         if self.llm_client is not None:
             return self.llm_client
+        validate_llm_http_url(self.settings.llm_base_url)
         return OpenAICompatibleClient(
             base_url=self.settings.llm_base_url,
             api_key=self.settings.effective_llm_api_key,
@@ -131,7 +133,10 @@ class TranslationPipeline:
 
         crops = [dewarp_polygon(image, reg.polygon) for reg in active_regions]
         recognizer = self.model_manager.get_recognizer(rec_backend, self.settings)
-        with self.model_manager.inference_lock:
+        if rec_backend != RecognizerBackend.VLM_LLAMACPP:
+            with self.model_manager.inference_lock:
+                rec_outputs = recognizer.recognize(crops, pack)
+        else:
             rec_outputs = recognizer.recognize(crops, pack)
 
         want_postprocess = pack.manifest.postprocess.enabled if use_postprocess is None else use_postprocess

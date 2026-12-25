@@ -9,12 +9,45 @@
 ## [Unreleased]
 
 ### Добавлено
+- Отчёт [AUDIT_AND_ARCHITECTURE_REPORT.md](AUDIT_AND_ARCHITECTURE_REPORT.md) с описанием архитектуры, реестра устранённых дефектов и уязвимостей, а также инструкции по раздельному запуску минимального CI и полного ML-стека.
+- Функция `validate_llm_http_url()` в `src/im_translator/core/paths.py` для централизованной проверки URL LLM/VLM-серверов.
+- Функция `sanitize_source_tag_content()` в `src/im_translator/translation/rag.py` для экранирования тегов `<source_text>` / `</source_text>` в промптах перевода.
+- Модель `SettingsUpdateRequest` в `src/im_translator/app/server.py` (с `ConfigDict(extra="forbid")`) и хелпер `_load_cli_pack()` в `src/im_translator/cli/main.py`.
+- Хелпер `_ensure_rgb_uint8()` в `src/im_translator/detection/craft.py` и кэш `_resized_cache` в `src/im_translator/synth/renderer_sprites.py`.
 
 ### Изменено
+- `src/im_translator/core/model_manager.py`: ключ кэша распознавателей расширен до 6-кортежа с `effective_llm_api_key` (сохранена совместимость с legacy 5-кортежем).
+- `src/im_translator/core/pipeline.py`: `inference_lock` не удерживается на время удалённых HTTP-вызовов `vlm_llamacpp`.
+- `src/im_translator/detection/dewarp.py`: автоинверсия тёмного фона в `detect_contours_fallback()` при `median < 110.0`, поддержка 1/3/4-канальных изображений и усреднение границ строки/колонки в `group_and_sort_regions()`.
+- `src/im_translator/recognition/onnx_ocr.py`: динамический учёт каналов `(1, 3)`, высоты и ширины входа из `input_meta.shape` в `recognize()`/`preprocess_crop()`, а также нормализация 2D/1/3/4-канальных кропов в `crop_to_png_base64()`.
+- `src/im_translator/training/train_onnx_ocr.py`, `train_vlm_lora.py`, `train_conlang_lora.py`: поддержка каталога в `dataset_path` (ONNX/VLM), строгая валидация JSONL/`UnicodeDecodeError`, явные `ImportError` с подсказкой по установке ML-зависимостей.
+- `docs/architecture.md`, `docs/pack_guide.md`, `docs/translation_rag_lora.md`, `README.md`: актуализированы поля `language_class` и `detection.default_detector`, описаны строгий `extra="forbid"`, AST-валидация `transform(raw_text, context=None)`, `validate_llm_http_url()`, автоинверсия тёмного фона, экранирование `<source_text>`, многострочный/PUA-поиск фраз в `GlossaryRAG` и разделение CI / полного ML-стека.
 
 ### Исправлено
+- `src/im_translator/core/schemas.py`: добавлены `ConfigDict(extra="forbid")` на `PackManifest`, `GlyphsMetaConfig`, `GlyphMetaEntry`, `GlossaryEntry` и проверка конечности координат `DetectedRegion.polygon`.
+- `src/im_translator/core/settings.py`: `load_settings()` больше не маскирует битый YAML и `ValidationError` — выбрасывает `ValueError`.
+- `src/im_translator/app/server.py`: `PUT /api/settings` сохраняет `allow_unsafe_postprocess` и `trusted_pack_ids` и сбрасывает `model_manager` при смене `llm_base_url`/`llm_model`/`effective_llm_api_key`; `/api/train/plan` возвращает HTTP `400` на невалидный JSONL.
+- `src/im_translator/core/pack_loader.py`: добавлен `RLock` для ленивой загрузки `postprocess.py`, регистрация модуля в `sys.modules` до `exec_module` (поддержка `@dataclass` + `from __future__ import annotations` на Python 3.11/3.12) и строгая AST-проверка обязательных позиционных/keyword-only аргументов `transform()`.
+- `src/im_translator/detection/craft.py`, `dbnet.py`: нормализация изображений через `_ensure_rgb_uint8()`, поддержка 3D/4D выходов CRAFT.
+- `src/im_translator/detection/dewarp.py`: проверка конечности полигонов в `order_polygon_points()`, сохранение `enabled`-статуса при слиянии фрагментов.
+- `src/im_translator/recognition/registry.py`: передача `effective_llm_api_key` в `VLMLlamaCppRecognizer`.
+- `src/im_translator/recognition/onnx_ocr.py`: корректное отображение символов при произвольных `blank_idx` и `eos_idx` (`idx - 1 if idx > blank_idx else idx`).
+- `src/im_translator/recognition/vlm_llamacpp.py`, `src/im_translator/translation/client.py`: безопасный разбор `choices`, `content=None` и списочного `content`.
+- `src/im_translator/recognition/vlm_peft.py`: чистый `ImportError` с инструкцией установки `im-translator[vlm]` при отсутствии `torch`/`transformers`.
+- `src/im_translator/synth/augmentations.py`, `generator.py`, `renderer_sprites.py`: безопасные границы `strikethrough` для малых глифов, проверка `new_w >= 4 and new_h >= 4` перед перспективным искажением, валидация `mode` в `generate_dataset()`, поддержка `anchor` и `unicodedata.combining` в `TTB`.
+- `src/im_translator/training/train_onnx_ocr.py`: учёт `case_sensitive=False`, ограничение длины CTC-последовательности (`_ctc_required_frames`) и симметричная обрезка эталонной строки, а также выбор устройства валидации `val_device = next(model.parameters()).device` после переноса модели на CPU при `export_onnx=True`.
+- `tests/test_security_and_fixes.py`, `tests/test_failure_points_and_regressions.py`: исправлено ветвление по наличию `torch` в `test_b8_autoregressive_decoder_and_tiny_crnn_trainer` для минимального CI и добавлен набор автотестов точек отказа.
+- `src/im_translator/translation/rag.py`: многострочный (`\s+`) и PUA-совместимый поиск многословных фраз в `_contains_phrase()`.
+- `packs/mt_hl/postprocess.py`: определение римских числительных в смешанном/нижнем регистре (`jkr -> srk = 61`, `rk -> kr = 9`) через `_VALID_ROMAN_RE` и исключение `"zer"` без ложных срабатываний на `ere`/`bere`/`erre`/`zer`.
+- `src/im_translator/app/static/app.js`: обработка `!res.ok` в `refreshCapabilities`, `refreshPacks`, `inspectPack`, `loadSettingsUI`, `btn-train-plan` и `settings-form`.
+- `src/im_translator/cli/main.py`: проверка `--mode`, перехват ошибок чтения `corpus_file` и запуска `infer` с чистым кодом завершения `1`.
 
 ### Безопасность
+- `src/im_translator/core/paths.py`, `app/server.py`, `core/pipeline.py`, `translation/client.py`, `recognition/vlm_llamacpp.py`: усилена SSRF-защита в `validate_llm_http_url()` — блокируются IPv6-mapped IPv4, `fd00:ec2::254`, `100.100.100.200`, `169.254.169.254`, `metadata.google.internal`, `metadata.azure.internal`, `instance-data`, FQDN с завершающей точкой, unspecified/multicast-адреса, встроенные учётные данные, CRLF и некорректные `%`-зоны.
+- `src/im_translator/app/server.py`: CSRF-проверка усилена обработкой `Sec-Fetch-Site: cross-site`, `Origin: null` / пустой `netloc` и фолбэком на `Referer`.
+- `src/im_translator/app/server.py`, `detection/dewarp.py`: DoS-ограничения `MAX_REGIONS = 500` на `regions_json`, проверка типа JSON-массива и ограничение выходных размеров `dewarp_polygon()` (`<= 4096`, `padding <= 128`).
+- `src/im_translator/translation/rag.py`, `translation/pivot.py`: экранирование `<source_text>` и `</source_text>` на обоих шагах пивот-перевода против выхода из разделителей промпта.
+- `src/im_translator/training/train_vlm_lora.py`, `src/im_translator/cli/main.py`: добавлены `validate_pack_id()` и `safe_resolve_under()` против Path Traversal.
 
 ---
 

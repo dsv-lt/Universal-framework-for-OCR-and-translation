@@ -21,7 +21,10 @@ class ModelManager:
         self._lock = threading.RLock()
         self.inference_lock = threading.RLock()
         self._detectors: dict[tuple[DetectorType, str, str], TextDetector] = {}
-        self._recognizers: dict[tuple[RecognizerBackend, str, str, str, str], TextRecognizer] = {}
+        self._recognizers: dict[
+            tuple[RecognizerBackend, str, str, str, str, str] | tuple[RecognizerBackend, str, str, str, str],
+            TextRecognizer,
+        ] = {}
 
     def get_detector(
         self,
@@ -52,9 +55,13 @@ class ModelManager:
             settings.device,
             settings.llm_base_url,
             settings.llm_model,
+            settings.effective_llm_api_key,
         )
+        legacy_key = key[:5]
         with self._lock:
             rec = self._recognizers.get(key)
+            if rec is None:
+                rec = self._recognizers.get(legacy_key)
             if rec is None:
                 rec = get_recognizer(backend, settings)
                 self._recognizers[key] = rec

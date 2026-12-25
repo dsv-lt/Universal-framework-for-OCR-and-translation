@@ -21,7 +21,7 @@ def get_recognizer(backend: RecognizerBackend, settings: AppSettings) -> TextRec
     if backend == RecognizerBackend.VLM_LLAMACPP:
         return VLMLlamaCppRecognizer(
             base_url=settings.llm_base_url,
-            api_key=settings.llm_api_key,
+            api_key=settings.effective_llm_api_key,
             model=settings.llm_model,
         )
     raise ValueError(f"Unsupported recognizer backend: {backend}")

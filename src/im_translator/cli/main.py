@@ -14,12 +14,18 @@ from rich.console import Console
 from rich.table import Table
 
 from im_translator.core.pack_loader import (
+    LoadedPack,
     create_pack_from_templates,
     discover_packs,
     load_pack,
     validate_pack,
 )
-from im_translator.core.paths import format_display_path, normalize_user_path
+from im_translator.core.paths import (
+    format_display_path,
+    normalize_user_path,
+    safe_resolve_under,
+    validate_pack_id,
+)
 from im_translator.core.pipeline import TranslationPipeline
 from im_translator.core.schemas import (
     AugmentationConfig,
@@ -39,6 +45,16 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+
+
+def _load_cli_pack(packs_dir: Path, pack_id: str) -> LoadedPack:
+    try:
+        validate_pack_id(pack_id)
+        pack_dir = safe_resolve_under(packs_dir, pack_id)
+        return load_pack(pack_dir)
+    except (ValueError, FileNotFoundError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
 
 
 @app.command()
@@ -164,7 +180,7 @@ def synth_preview(
     """Render a synthetic preview PNG using a Language Pack's sprites or font."""
     settings = load_settings()
     target_packs = normalize_user_path(packs_dir) if packs_dir else settings.packs_path
-    pack = load_pack(target_packs / pack_id)
+    pack = _load_cli_pack(target_packs, pack_id)
     out_path = normalize_user_path(output)
     png_bytes = render_preview(
         pack=pack,
@@ -191,13 +207,21 @@ def synth_generate(
     packs_dir: Optional[str] = typer.Option(None, help="Packs directory."),
 ) -> None:
     """Generate a synthetic OCR/VLM dataset (`images/` + `labels.jsonl`)."""
+    if mode not in ("line", "block"):
+        console.print("[red]Invalid --mode: expected 'line' or 'block'.[/red]")
+        raise typer.Exit(code=1)
+
     settings = load_settings()
     target_packs = normalize_user_path(packs_dir) if packs_dir else settings.packs_path
-    pack = load_pack(target_packs / pack_id)
+    pack = _load_cli_pack(target_packs, pack_id)
 
     corpus_lines: list[str] = []
     if corpus_file is not None:
-        corpus_lines = normalize_user_path(corpus_file).read_text(encoding="utf-8").splitlines()
+        try:
+            corpus_lines = normalize_user_path(corpus_file).read_text(encoding="utf-8").splitlines()
+        except (FileNotFoundError, OSError, UnicodeDecodeError) as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1) from exc
 
     labels_path = generate_dataset(
         pack=pack,
@@ -228,22 +252,26 @@ def infer_cmd(
     settings = load_settings()
     configure_runtime_caches(settings)
     target_packs = normalize_user_path(packs_dir) if packs_dir else settings.packs_path
-    pack = load_pack(target_packs / pack_id)
+    pack = _load_cli_pack(target_packs, pack_id)
 
-    with Image.open(normalize_user_path(image_path)) as img:
-        rgb = np.asarray(img.convert("RGB"), dtype=np.uint8)
+    try:
+        with Image.open(normalize_user_path(image_path)) as img:
+            rgb = np.asarray(img.convert("RGB"), dtype=np.uint8)
 
-    pipeline = TranslationPipeline(settings=settings)
-    result = pipeline.run(
-        image=rgb,
-        pack=pack,
-        detector_type=detector,
-        recognizer_backend=backend,
-        use_postprocess=False if no_postprocess else None,
-        target_lang=target_lang,
-        skip_translation=skip_translation,
-        demo_contour_fallback=demo_contour_fallback,
-    )
+        pipeline = TranslationPipeline(settings=settings)
+        result = pipeline.run(
+            image=rgb,
+            pack=pack,
+            detector_type=detector,
+            recognizer_backend=backend,
+            use_postprocess=False if no_postprocess else None,
+            target_lang=target_lang,
+            skip_translation=skip_translation,
+            demo_contour_fallback=demo_contour_fallback,
+        )
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
     console.print_json(json.dumps(result.model_dump(mode="json", exclude={"regions": {"__all__": {"crop_base64"}}}), ensure_ascii=False))
 
 

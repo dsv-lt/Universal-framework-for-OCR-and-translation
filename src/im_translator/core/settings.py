@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from im_translator.core.paths import format_display_path, normalize_user_path
 
@@ -99,11 +99,14 @@ def load_settings(config_path: Path | None = None) -> AppSettings:
     path = config_path or get_config_path()
     if not path.exists():
         return AppSettings()
-    with path.open("r", encoding="utf-8") as fh:
-        raw = yaml.safe_load(fh) or {}
-    if not isinstance(raw, dict):
-        return AppSettings()
-    return AppSettings.model_validate(raw)
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            raw = yaml.safe_load(fh)
+        if raw is None:
+            return AppSettings()
+        return AppSettings.model_validate(raw)
+    except (yaml.YAMLError, ValidationError) as exc:
+        raise ValueError(f"Invalid settings file '{path}': {exc}") from exc
 
 
 def save_settings(settings: AppSettings, config_path: Path | None = None) -> Path:

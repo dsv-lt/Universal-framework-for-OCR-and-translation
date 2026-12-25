@@ -32,19 +32,20 @@
 - [docs/architecture.md](docs/architecture.md) — полная спецификация архитектуры и форматов.
 - [docs/pack_guide.md](docs/pack_guide.md) — пошаговое руководство по созданию своего Language Pack из шаблонов (`docs/templates/`).
 - [docs/translation_rag_lora.md](docs/translation_rag_lora.md) — руководство по пивот-переводу через EN, заполнению `glossary.json`/`grammar.md` и выбору между RAG и Text LoRA.
+- [AUDIT_AND_ARCHITECTURE_REPORT.md](AUDIT_AND_ARCHITECTURE_REPORT.md) — отчёт по аудиту безопасности, реестру исправлений и разделению CI / полного ML-стека.
 
 ---
 
 ## Поддерживаемые классы языков и рендереры
 
-- **Классы языков (`class`):**
+- **Классы языков (`language_class` в `manifest.yaml`, флаг `--class` в CLI):**
   - `cipher` — шифры и альтернативные письменности реальных языков (например, `[HL] → Basq`).
   - `conlang` — полноценные вымышленные языки со своей грамматикой и лексикой.
   - `natural` — малоресурсные и исторические естественные языки.
 - **Типы рендера символов для синтетики (`script.renderer`):**
   - `sprites` — папка `glyphs/` с прозрачными PNG-спрайтами (поддерживает несколько рукописных вариантов одной буквы и диакритические якоря) + `glyphs_meta.yaml`.
   - `font` — векторный шрифт `.ttf` / `.otf` (включая кернинг, лигатуры, RTL/TTB через Pillow / HarfBuzz).
-- **Детекторы (`detection.detector`):**
+- **Детекторы (`detection.default_detector` в `manifest.yaml`):**
   - `craft` — CRAFT ONNX (тепловые карты символов и связок — хорошо видит незнакомые шрифты).
   - `dbnet` — DBNet++ ONNX (быстрая сегментация текстовых областей с `unclip`).
 
@@ -104,7 +105,12 @@ im-translator serve --host 127.0.0.1 --port 8000
 
 ---
 
-## Тестирование
+## Тестирование и профили окружения
+
+Тестовый контур разделён на два уровня:
+
+- **Минимальный CI** (`.github/workflows/ci.yml`, Python 3.11 / 3.12): устанавливается через `pip install -e ".[dev]"`, проверяет наличие `## [Unreleased]` в `CHANGELOG.md` и выполняет `pytest -v` без тяжёлых ML-пакетов.
+- **Полный ML-стек** (локальная разработка, экспорт и обучение): дополнительно устанавливаются `onnx`, `onnxruntime` (`pip install -e ".[onnx]"`) и `torch`, `transformers`, `peft`, `jiwer` (`pip install -e ".[vlm,train]"`).
 
 ```bash
 pytest -v

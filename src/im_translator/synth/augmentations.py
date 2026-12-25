@@ -109,7 +109,7 @@ def _apply_geometric_warp(
     )
 
     # Perspective distortion
-    if cfg.perspective_strength > 0.005:
+    if cfg.perspective_strength > 0.005 and new_w >= 4 and new_h >= 4:
         s = cfg.perspective_strength
         src = np.array([[0, 0], [new_w - 1, 0], [new_w - 1, new_h - 1], [0, new_h - 1]], dtype=np.float32)
         dx = new_w * s * 0.5
@@ -166,12 +166,23 @@ def apply_augmentations(
     # Optional strikethrough line on ink before geometric warp so it tilts naturally with text
     if cfg.strikethrough_prob > 0 and float(gen.random()) < cfg.strikethrough_prob:
         h, w = rgba.shape[:2]
-        y1 = int(gen.integers(max(2, int(h * 0.35)), max(3, int(h * 0.65))))
-        y2 = int(gen.integers(max(2, int(h * 0.35)), max(3, int(h * 0.65))))
-        x1 = int(gen.integers(2, max(3, int(w * 0.25))))
-        x2 = int(gen.integers(max(4, int(w * 0.7)), max(5, w - 2)))
+        y_min = 0 if h < 8 else 2
+        y_low = min(max(y_min, int(h * 0.35)), max(0, h - 1))
+        y_high = max(y_low + 1, min(h, int(h * 0.65)))
+        y1 = int(gen.integers(y_low, y_high))
+        y2 = int(gen.integers(y_low, y_high))
+
+        x1_low = 0 if w < 8 else 2
+        x1_high = max(x1_low + 1, min(w, int(w * 0.25)))
+        x1 = int(gen.integers(x1_low, x1_high))
+
+        x2_low = min(max(x1 + 1, int(w * 0.7)), max(0, w - 1))
+        x2_high = max(x2_low + 1, w if w < 8 else min(w, max(x2_low + 1, w - 2)))
+        x2 = int(gen.integers(x2_low, x2_high))
+
         ink_col = tuple(int(c) for c in rgba[rgba[:, :, 3] > 30][0, :3]) if np.any(rgba[:, :, 3] > 30) else (25, 20, 18)
-        cv2.line(rgba, (x1, y1), (x2, y2), (*ink_col, 230), thickness=max(2, h // 26), lineType=cv2.LINE_AA)
+        thickness = max(1, min(max(2, h // 26), h))
+        cv2.line(rgba, (x1, y1), (x2, y2), (*ink_col, 230), thickness=thickness, lineType=cv2.LINE_AA)
 
     warped_rgba = _apply_geometric_warp(rgba, cfg, gen)
     wh, ww = warped_rgba.shape[:2]

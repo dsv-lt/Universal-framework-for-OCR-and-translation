@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from im_translator.core.pack_loader import LoadedPack
 from im_translator.core.schemas import GlossaryEntry
 from im_translator.translation.client import OpenAICompatibleClient
-from im_translator.translation.rag import GlossaryRAG
+from im_translator.translation.rag import GlossaryRAG, sanitize_source_tag_content
 
 _LANG_NAMES = {
     "en": "English",
@@ -97,6 +97,7 @@ class PivotTranslator:
             proper_list = ", ".join(f"{h.term} -> {h.en}" for h in proper_hits)
             stage2_sys += f"\n\nPreserved Proper Nouns (keep canonical names consistent): {proper_list}"
 
+        safe_en_text = sanitize_source_tag_content(en_text)
         pivot_messages = [
             {
                 "role": "system",
@@ -104,7 +105,7 @@ class PivotTranslator:
             },
             {
                 "role": "user",
-                "content": f"Translate the following English text into {target_label}:\n\n<source_text>\n{en_text}\n</source_text>",
+                "content": f"Translate the following English text into {target_label}:\n\n<source_text>\n{safe_en_text}\n</source_text>",
             },
         ]
         target_text = self.client.chat_completion(pivot_messages)

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import dataclass, field
+import hashlib
 import importlib.util
 import json
-import shutil
-from dataclasses import dataclass, field
 from pathlib import Path
+import shutil
+import sys
+import threading
 from typing import Any, Callable
 
 import yaml
@@ -42,6 +45,12 @@ class LoadedPack:
     grammar_text: str = ""
     postprocess_fn: PostprocessFn | None = None
     postprocess_module_path: Path | None = None
+    _postprocess_lock: threading.RLock = field(
+        default_factory=threading.RLock,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     @property
     def pack_id(self) -> str:
@@ -60,7 +69,9 @@ class LoadedPack:
 
     def apply_postprocess(self, raw_text: str, context: dict[str, Any] | None = None) -> PostprocessResult:
         if self.postprocess_fn is None and self.postprocess_module_path is not None and self.postprocess_module_path.is_file():
-            self.postprocess_fn = _load_postprocess_fn(self.postprocess_module_path)
+            with self._postprocess_lock:
+                if self.postprocess_fn is None:
+                    self.postprocess_fn = _load_postprocess_fn(self.postprocess_module_path)
         if self.postprocess_fn is None:
             return PostprocessResult(text=raw_text, original_script=raw_text)
         result = self.postprocess_fn(raw_text, context or {})
@@ -101,13 +112,20 @@ def _load_glossary_entries(glossary_path: Path) -> list[GlossaryEntry]:
 
 
 def _load_postprocess_fn(module_path: Path) -> PostprocessFn:
-    spec = importlib.util.spec_from_file_location(f"im_translator_pack_{module_path.stem}_{id(module_path)}", module_path)
+    mod_hash = hashlib.sha256(str(module_path.resolve()).encode("utf-8")).hexdigest()[:12]
+    spec = importlib.util.spec_from_file_location(f"im_translator_pack_{module_path.stem}_{mod_hash}", module_path)
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load module spec from {module_path}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(spec.name, None)
+        raise
     fn = getattr(module, "transform", None)
     if fn is None or not callable(fn):
+        sys.modules.pop(spec.name, None)
         raise AttributeError(f"{module_path} must define a callable 'transform(raw_text, context)' function")
     return fn
 
@@ -136,12 +154,14 @@ def _validate_postprocess_ast(mod_path: Path, mod_rel: str, issues: list[Validat
 
     fn_node = transform_defs[0]
     total_pos_args = len(fn_node.args.posonlyargs) + len(fn_node.args.args)
-    if total_pos_args < 1 and fn_node.args.vararg is None:
+    required_pos_args = total_pos_args - len(fn_node.args.defaults)
+    has_required_kwonly = any(d is None for d in fn_node.args.kw_defaults)
+    if not ((total_pos_args >= 2 or fn_node.args.vararg is not None) and required_pos_args <= 2 and not has_required_kwonly):
         issues.append(
             ValidationIssue(
                 level="error",
                 file=mod_rel,
-                message="transform() must accept at least (raw_text, context=None).",
+                message="transform() must accept (raw_text, context=None) without extra required parameters.",
             )
         )
 

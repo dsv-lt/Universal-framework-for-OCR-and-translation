@@ -41,7 +41,8 @@ NUMERAL_VALUES_HL: dict[str, tuple[int, str]] = {
     "g": (1000, "M"),
 }
 
-_COMMON_NON_NUMERAL_BASQ = {"ere", "ek", "er", "be", "ke"}
+_VALID_ROMAN_RE = re.compile(r"^M{0,4}(CM|CD|D?C{0,4})(XC|XL|L?X{0,4})(IX|IV|V?I{0,4})$")
+_COMMON_NON_NUMERAL_BASQ = {"ere", "ek", "er", "be", "ke", "zer"}
 
 
 def swap_consonants(text: str) -> str:
@@ -79,15 +80,16 @@ def transform(raw_text: str, context: dict[str, Any] | None = None) -> dict[str,
         if tok_basq.lower() in _COMMON_NON_NUMERAL_BASQ:
             continue
         tok_hl = swap_consonants(tok_basq)
-        # Flag repeated-letter numerals (e.g. Rrr -> kkk=3) or all-uppercase Roman sequences
+        decoded = _decode_hl_numeral(tok_hl)
+        if decoded is None:
+            continue
+        val, roman = decoded
         is_repeated = len(set(tok_hl.lower())) == 1 and len(tok_hl) >= 2
         is_all_upper_numeral = tok_basq.isupper() and len(tok_basq) >= 2
-        if is_repeated or is_all_upper_numeral:
-            decoded = _decode_hl_numeral(tok_hl)
-            if decoded is not None:
-                val, roman = decoded
-                notes.append(f"Numeral candidate '{tok_basq}' ([HL] '{tok_hl}') = {val} ({roman})")
-                numeral_hints.append({"basq": tok_basq, "hl": tok_hl, "value": val, "roman": roman})
+        is_valid_roman = bool(roman) and (_VALID_ROMAN_RE.fullmatch(roman) is not None)
+        if is_repeated or is_all_upper_numeral or is_valid_roman:
+            notes.append(f"Numeral candidate '{tok_basq}' ([HL] '{tok_hl}') = {val} ({roman})")
+            numeral_hints.append({"basq": tok_basq, "hl": tok_hl, "value": val, "roman": roman})
 
     return {
         "text": cleaned,
