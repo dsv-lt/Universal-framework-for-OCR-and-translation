@@ -41,11 +41,20 @@ def test_sprite_glyph_renderer_directions() -> None:
 
 
 def test_font_glyph_renderer_with_system_font() -> None:
-    fonts = list(Path("/usr/share/fonts").rglob("*.ttf"))
-    if not fonts:
-        pytest.skip("No TrueType fonts installed on system")
+    from PIL import ImageFont
 
-    renderer = FontGlyphRenderer(font_path=fonts[0], font_size=40)
+    font_path: Path | None = None
+    for candidate in sorted(Path("/usr/share/fonts").rglob("*.ttf")):
+        try:
+            ImageFont.truetype(str(candidate), size=40)
+            font_path = candidate
+            break
+        except OSError:
+            continue
+    if font_path is None:
+        pytest.skip("No scalable TrueType fonts installed on system")
+
+    renderer = FontGlyphRenderer(font_path=font_path, font_size=40)
     canvas = renderer.render_text("hello world")
     assert canvas.mode == "RGBA"
     assert np.any(np.asarray(canvas)[:, :, 3] > 0)

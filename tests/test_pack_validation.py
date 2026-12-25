@@ -112,9 +112,18 @@ def test_create_pack_from_templates_sprites_and_font(tmp_path: Path) -> None:
         templates_dir=TEMPLATES_DIR,
     )
     assert (font_dir / "postprocess.py").is_file()
-    # Attach a real system TTF if present to confirm full font validation passes
-    ttf_candidates = list(Path("/usr/share/fonts").rglob("*.ttf"))
-    if ttf_candidates:
-        shutil.copyfile(ttf_candidates[0], font_dir / "font.ttf")
+    # Attach a real scalable system TTF if present to confirm full font validation passes
+    from PIL import ImageFont
+
+    font_path: Path | None = None
+    for candidate in sorted(Path("/usr/share/fonts").rglob("*.ttf")):
+        try:
+            ImageFont.truetype(str(candidate), size=32)
+            font_path = candidate
+            break
+        except OSError:
+            continue
+    if font_path is not None:
+        shutil.copyfile(font_path, font_dir / "font.ttf")
         rep = validate_pack(font_dir)
         assert rep.valid is True
